@@ -179,7 +179,7 @@ void drawWrapped(const String& s, int y, int lineH, int maxLines) {
 
 void showStatus(const char* title, const String& detail = "") {
   u8g2.clearBuffer();
-  u8g2.setFont(u8g2_font_7x13B_t_cyrillic);
+  u8g2.setFont(u8g2_font_7x13_t_cyrillic);
   u8g2.drawUTF8(0, 12, title);
   u8g2.drawHLine(0, 15, 128);
   u8g2.setFont(u8g2_font_6x12_t_cyrillic);
@@ -458,7 +458,7 @@ bool recordWhileHeld() {
     if (millis() - lastUi > 150) {
       lastUi = millis();
       u8g2.clearBuffer();
-      u8g2.setFont(u8g2_font_7x13B_t_cyrillic);
+      u8g2.setFont(u8g2_font_7x13_t_cyrillic);
       u8g2.drawUTF8(0, 12, "Слухаю...");
       u8g2.drawHLine(0, 15, 128);
       u8g2.drawFrame(0, 30, 128, 14);
@@ -745,7 +745,7 @@ void otaProgress(size_t done, size_t total) {
   if (millis() - last < 300 && done < total) return;
   last = millis();
   u8g2.clearBuffer();
-  u8g2.setFont(u8g2_font_7x13B_t_cyrillic);
+  u8g2.setFont(u8g2_font_7x13_t_cyrillic);
   u8g2.drawUTF8(0, 12, "Оновлення...");
   u8g2.drawHLine(0, 15, 128);
   u8g2.drawFrame(0, 30, 128, 14);
