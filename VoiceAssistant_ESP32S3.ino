@@ -9,9 +9,9 @@
     Кнопки (між піном і GND):           TALK=GPIO0 (BOOT), VOL-=39, VOL+=40
 
   Схема роботи (push-to-talk):
-    тримаєте TALK -> запис у PSRAM -> OpenAI STT (розпізнавання)
-    -> OpenAI Chat (відповідь + інструменти: play_radio / stop_radio / set_volume)
-    -> OpenAI TTS (озвучка, MP3-потік) -> динамік.
+    тримаєте TALK -> запис у PSRAM -> Groq Whisper (розпізнавання)
+    -> Groq Chat (відповідь + інструменти: play_radio / stop_radio / set_volume)
+    -> Google Translate TTS (озвучка, MP3) -> динамік.
     Радіо під час розмови зупиняється і потім саме відновлюється.
 
   Налаштування Arduino IDE (Tools):
@@ -26,7 +26,7 @@
   НАЛАШТУВАННЯ Wi-Fi І КЛЮЧА - НА САМІЙ ПЛАТІ (нічого не вписується у скетч):
     Перший запуск (або утримуйте кнопку VOL- під час увімкнення, або Wi-Fi не підключається):
     плата створює мережу "Voice-Setup" (пароль voice1234). Підключіться з телефона,
-    відкрийте http://192.168.4.1 , введіть Wi-Fi і ключ OpenAI, натисніть "Зберегти".
+    відкрийте http://192.168.4.1 , введіть Wi-Fi і ключ Groq, натисніть "Зберегти".
     Дані зберігаються у пам'яті плати (NVS). Ключ не потрапляє у .bin.
   ОНОВЛЕННЯ ПО WI-FI: після першої прошивки відкрийте http://<IP плати> (IP видно на екрані;
     логін admin, пароль = AP_PASS). Там: кнопка "Оновити з GitHub" (береться Release "latest"
@@ -59,20 +59,19 @@
 #include "AudioOutputI2S.h"
 
 // ===================== НАЛАШТУВАННЯ =====================
-// Wi-Fi і ключ OpenAI вводяться через сторінку налаштувань на платі (див. вище)
+// Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.1";
+const char* FW_VERSION = "1.2";
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
 const char* AP_NAME = "Voice-Setup";
 const char* AP_PASS = "voice1234";
 
-// Моделі й голос - за потреби змініть на актуальні у вашому акаунті OpenAI
-const char* STT_MODEL    = "whisper-1";
+// Моделі Groq (безкоштовний ключ): змініть назву, якщо модель зникне зі списку Groq
+const char* STT_MODEL    = "whisper-large-v3";
 const char* STT_LANGUAGE = "uk";          // "" = автовизначення мови
-const char* CHAT_MODEL   = "gpt-4o-mini";
-const char* TTS_MODEL    = "tts-1";
-const char* TTS_VOICE    = "alloy";
+const char* CHAT_MODEL   = "openai/gpt-oss-20b";   // Groq; інструменти підтримуються
+const char* TTS_LANG     = "uk";                  // мова озвучки (Google Translate TTS)
 
 // Динамік (MAX98357A)
 #define PIN_SPK_BCLK 15
@@ -115,7 +114,7 @@ struct Resp { int status = 0; bool chunked = false; long len = -1; };
 struct ChatResult { String content; String tool; String arg; bool ok = false; };
 // ========================================================
 
-static const char* API_HOST = "api.openai.com";
+static const char* API_HOST = "api.groq.com";
 static const int   REC_RATE = 16000;
 static const size_t MAX_REC_BYTES = (size_t)REC_RATE * 2 * MAX_REC_SEC;
 static uint8_t* recBuf = nullptr;   // запис у PSRAM
@@ -272,7 +271,7 @@ int findStation(String q) {
   return -1;
 }
 
-// ============================ HTTPS (OpenAI) ============================
+// ============================ HTTPS (Groq) ============================
 
 String readLineBlock(WiFiClientSecure& c, uint32_t timeoutMs) {
   String s;
@@ -506,7 +505,7 @@ String transcribe() {
 
   WiFiClientSecure c;
   if (!connectApi(c)) { Serial.println("STT: немає з'єднання"); return ""; }
-  sendRequestHead(c, "/v1/audio/transcriptions", "multipart/form-data; boundary=" + boundary, total);
+  sendRequestHead(c, "/openai/v1/audio/transcriptions", "multipart/form-data; boundary=" + boundary, total);
   bool ok = writeAll(c, (const uint8_t*)pre.c_str(), pre.length()) && writeAll(c, wav, 44);
   if (ok) ok = writeAll(c, recBuf, pcmBytes);
   if (ok) ok = writeAll(c, (const uint8_t*)post.c_str(), post.length());
@@ -545,7 +544,8 @@ ChatResult chat(const String& userText) {
   ChatResult res;
   JsonDocument req;
   req["model"] = CHAT_MODEL;
-  req["max_tokens"] = 200;
+  req["max_tokens"] = 600;
+  req["reasoning_effort"] = "low";
   JsonArray msgs = req["messages"].to<JsonArray>();
   JsonObject sys = msgs.add<JsonObject>();
   sys["role"] = "system"; sys["content"] = systemPrompt();
@@ -563,7 +563,7 @@ ChatResult chat(const String& userText) {
 
   WiFiClientSecure c;
   Resp r;
-  if (!postJson(c, "/v1/chat/completions", body, r)) { Serial.println("Chat: немає з'єднання"); return res; }
+  if (!postJson(c, "/openai/v1/chat/completions", body, r)) { Serial.println("Chat: немає з'єднання"); return res; }
   if (r.status != 200) { reportApiError(c, r, "Chat"); return res; }
   String rb = readBodyString(c, r);
   JsonDocument doc;
@@ -592,30 +592,39 @@ void pushHistory(const String& user, const String& assistant) {
   while (hist.size() > HIST_MAX) hist.erase(hist.begin());
 }
 
-// ============================ TTS ============================
-void speak(const String& text) {
-  if (!text.length()) return;
-  showStatus("Говорю", text);
+// ============================ TTS (Google Translate, безкоштовно) ============================
+static String urlEncode(const String& in) {
+  String o;
+  char buf[4];
+  for (size_t i = 0; i < in.length(); i++) {
+    uint8_t ch = (uint8_t)in[i];
+    if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+        ch == '-' || ch == '_' || ch == '.' || ch == '~') o += (char)ch;
+    else { snprintf(buf, sizeof(buf), "%%%02X", ch); o += buf; }
+  }
+  return o;
+}
 
-  JsonDocument req;
-  req["model"] = TTS_MODEL;
-  req["voice"] = TTS_VOICE;
-  req["input"] = text;
-  req["response_format"] = "mp3";
-  String body;
-  serializeJson(req, body);
-
+// Озвучка одного короткого шматка (до ~180 символів)
+bool speakChunk(const String& chunk) {
   WiFiClientSecure c;
+  c.setInsecure();
+  if (!c.connect("translate.google.com", 443)) { Serial.println("TTS: немає з'єднання"); return false; }
+  c.printf("GET /translate_tts?ie=UTF-8&client=tw-ob&tl=%s&q=%s HTTP/1.1\r\n"
+           "Host: translate.google.com\r\n"
+           "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n"
+           "Accept: */*\r\nConnection: close\r\n\r\n",
+           TTS_LANG, urlEncode(chunk).c_str());
   Resp r;
-  if (!postJson(c, "/v1/audio/speech", body, r)) { Serial.println("TTS: немає з'єднання"); return; }
-  if (r.status != 200) { reportApiError(c, r, "TTS"); return; }
+  if (!readResponseHeaders(c, r)) { Serial.println("TTS: немає відповіді"); return false; }
+  if (r.status != 200) { reportApiError(c, r, "TTS"); return false; }
 
   HttpBodySource src(c, r);
   AudioFileSourceBuffer *b = new AudioFileSourceBuffer(&src, TTS_BUFFER);
   AudioGeneratorMP3 *gen = new AudioGeneratorMP3();
   if (gen->begin(b, out)) {
     uint32_t t0 = millis();
-    while (gen->isRunning() && millis() - t0 < 45000) {
+    while (gen->isRunning() && millis() - t0 < 30000) {
       if (!gen->loop()) break;
       if (src.finished() && b->getFillLevel() == 0) break;     // усе відтворено
     }
@@ -625,6 +634,40 @@ void speak(const String& text) {
   delete gen;
   b->close();
   delete b;
+  return true;
+}
+
+void speak(const String& text) {
+  if (!text.length()) return;
+  showStatus("Говорю", text);
+
+  const size_t MAXC = 170;
+  String rest = text;
+  rest.trim();
+  while (rest.length()) {
+    String chunk;
+    if (rest.length() <= MAXC) {
+      chunk = rest; rest = "";
+    } else {
+      int cut = -1;
+      for (int i = (int)MAXC; i > 40; i--) {                   // шукаємо кінець речення
+        char ch = rest[i];
+        if (ch == '.' || ch == '!' || ch == '?') { cut = i + 1; break; }
+      }
+      if (cut < 0) for (int i = (int)MAXC; i > 40; i--) {       // або кому/пробіл
+        char ch = rest[i];
+        if (ch == ',' || ch == ';' || ch == ' ') { cut = i + 1; break; }
+      }
+      if (cut < 0) {                                           // жорстка межа, не ламаючи UTF-8
+        cut = MAXC;
+        while (cut > 1 && ((uint8_t)rest[cut] & 0xC0) == 0x80) cut--;
+      }
+      chunk = rest.substring(0, cut);
+      rest = rest.substring(cut);
+    }
+    chunk.trim(); rest.trim();
+    if (chunk.length() && !speakChunk(chunk)) break;
+  }
 }
 
 // ============================ ДІАЛОГ ============================
@@ -712,8 +755,8 @@ void runConfigPortal() {
                "<form method=POST action=/save>"
                "<label>Назва Wi-Fi (SSID)</label><input name=ssid value=\"" + htmlEscape(cfgSsid) + "\">"
                "<label>Пароль Wi-Fi</label><input name=pass type=password>"
-               "<label>Ключ OpenAI (sk-...)</label><input name=key type=password placeholder=\"" +
-               String(cfgKey.length() ? "збережено - залиште порожнім, щоб не змінювати" : "sk-...") + "\">"
+               "<label>Ключ Groq (gsk_...)</label><input name=key type=password placeholder=\"" +
+               String(cfgKey.length() ? "збережено - залиште порожнім, щоб не змінювати" : "gsk_...") + "\">"
                "<label>GitHub-репозиторій для оновлень (власник/назва, необов'язково)</label><input name=repo value=\"" + htmlEscape(cfgRepo) + "\" placeholder=\"user/voice-assistant\">"
                "<button>Зберегти</button></form>";
     server.send(200, "text/html; charset=utf-8", h);
