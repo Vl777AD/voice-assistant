@@ -62,6 +62,7 @@
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
 const char* FW_VERSION = "1.2";
+const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
 const char* AP_NAME = "Voice-Setup";
@@ -780,6 +781,7 @@ void loadConfig() {
   cfgPass = prefs.getString("pass", "");
   cfgKey  = prefs.getString("okey", "");
   cfgRepo = prefs.getString("repo", "");
+  if (cfgRepo.indexOf('/') < 1) cfgRepo = DEFAULT_REPO;   // репозиторій за замовчуванням
 }
 
 // ============================ ОНОВЛЕННЯ ПО WI-FI (OTA) ============================
