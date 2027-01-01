@@ -1,0 +1,912 @@
+/*
+  ESP32-S3 Voice Assistant + Internet Radio  (власний аналог xiaozhi, Arduino IDE)
+
+  Плата: ESP32-S3-DevKitC-1 N16R8 (16 МБ flash, 8 МБ PSRAM)
+  Залізо та підключення (як у плати xiaozhi "Bread Compact WiFi"):
+    INMP441 (L/R -> GND, VDD -> 3V3):   WS=4,  SCK=5,  SD=6
+    MAX98357A (VIN -> 5V):              DIN=7, BCLK=15, LRC=16
+    OLED SSD1306 128x64 (I2C):          SDA=41, SCL=42
+    Кнопки (між піном і GND):           TALK=GPIO0 (BOOT), VOL-=39, VOL+=40
+
+  Схема роботи (push-to-talk):
+    тримаєте TALK -> запис у PSRAM -> OpenAI STT (розпізнавання)
+    -> OpenAI Chat (відповідь + інструменти: play_radio / stop_radio / set_volume)
+    -> OpenAI TTS (озвучка, MP3-потік) -> динамік.
+    Радіо під час розмови зупиняється і потім саме відновлюється.
+
+  Налаштування Arduino IDE (Tools):
+    Board: ESP32S3 Dev Module        Flash Size: 16MB
+    PSRAM: "OPI PSRAM"               USB CDC On Boot: Enabled
+    Partition Scheme: "16M Flash (3MB APP/9.9MB FATFS)" (або будь-яка з APP від 2 МБ)
+    Ядро esp32 by Espressif: 2.0.17 (рекомендовано; з ядром 3.x можливий конфлікт драйверів I2S)
+
+  Бібліотеки (Менеджер бібліотек):
+    ESP8266Audio (Earle F. Philhower), U8g2 (olikraus), ArduinoJson 7.x (Benoit Blanchon)
+
+  НАЛАШТУВАННЯ Wi-Fi І КЛЮЧА - НА САМІЙ ПЛАТІ (нічого не вписується у скетч):
+    Перший запуск (або утримуйте кнопку VOL- під час увімкнення, або Wi-Fi не підключається):
+    плата створює мережу "Voice-Setup" (пароль voice1234). Підключіться з телефона,
+    відкрийте http://192.168.4.1 , введіть Wi-Fi і ключ OpenAI, натисніть "Зберегти".
+    Дані зберігаються у пам'яті плати (NVS). Ключ не потрапляє у .bin.
+  ОНОВЛЕННЯ ПО WI-FI: після першої прошивки відкрийте http://<IP плати> (IP видно на екрані;
+    логін admin, пароль = AP_PASS). Там: кнопка "Оновити з GitHub" (береться Release "latest"
+    вашого публічного репозиторію, вказаного на сторінці налаштувань) або завантаження файлу *.ino.bin.
+    Потрібна схема розділів з двома OTA-слотами: "16M Flash (3MB APP/9.9MB FATFS)".
+  УВАГА: TLS без перевірки сертифіката (setInsecure).
+*/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiMulti.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Update.h>
+#include <HTTPClient.h>
+#include <ESPmDNS.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <U8g2lib.h>
+#include <driver/i2s.h>
+#include <vector>
+#if __has_include(<esp_idf_version.h>)
+#include <esp_idf_version.h>
+#endif
+#include "AudioFileSource.h"
+#include "AudioFileSourceICYStream.h"
+#include "AudioFileSourceBuffer.h"
+#include "AudioGeneratorMP3.h"
+#include "AudioOutputI2S.h"
+
+// ===================== НАЛАШТУВАННЯ =====================
+// Wi-Fi і ключ OpenAI вводяться через сторінку налаштувань на платі (див. вище)
+String cfgSsid, cfgPass, cfgKey, cfgRepo;
+const char* FW_VERSION = "1.1";
+const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
+WebServer* webSrv = nullptr;
+const char* AP_NAME = "Voice-Setup";
+const char* AP_PASS = "voice1234";
+
+// Моделі й голос - за потреби змініть на актуальні у вашому акаунті OpenAI
+const char* STT_MODEL    = "whisper-1";
+const char* STT_LANGUAGE = "uk";          // "" = автовизначення мови
+const char* CHAT_MODEL   = "gpt-4o-mini";
+const char* TTS_MODEL    = "tts-1";
+const char* TTS_VOICE    = "alloy";
+
+// Динамік (MAX98357A)
+#define PIN_SPK_BCLK 15
+#define PIN_SPK_LRC  16
+#define PIN_SPK_DOUT 7
+// Мікрофон (INMP441)
+#define PIN_MIC_SCK  5
+#define PIN_MIC_WS   4
+#define PIN_MIC_SD   6
+// Кнопки (між пiном і GND)
+#define PIN_TALK     0     // кнопка BOOT на платі
+#define PIN_VOL_DN   39
+#define PIN_VOL_UP   40
+// OLED
+#define PIN_OLED_SDA 41
+#define PIN_OLED_SCL 42
+
+const float   MAX_GAIN     = 0.5f;   // верхня межа підсилення динаміка
+const uint8_t VOL_STEPS    = 20;
+const uint8_t VOL_DEFAULT  = 8;
+const int     MIC_SHIFT    = 14;     // підсилення мікрофона: менше число = гучніше (16 = без підсилення)
+const int     MAX_REC_SEC  = 12;
+const int     MIN_REC_MS   = 400;
+const uint32_t RADIO_BUFFER = 64 * 1024;   // PSRAM дозволяє великий буфер
+const uint32_t TTS_BUFFER   = 32 * 1024;
+
+struct Station { const char* name; const char* alias; const char* url; };
+// Перевірте URL: потоки можуть змінюватись. Потрібні MP3 по http.
+Station stations[] = {
+  { "SomaFM Groove Salad", "somafm groove salad ambient chill", "http://ice1.somafm.com/groovesalad-128-mp3" },
+  { "Radio Paradise",      "paradise",                          "http://stream.radioparadise.com/mp3-128" },
+  { "Radio ROKS",          "roks",                              "http://online.radioroks.ua/RadioROKS" },
+  { "Hit FM",              "hit",                               "http://online.hitfm.ua/HitFM" },
+  { "Kiss FM",             "kiss",                              "http://online.kissfm.ua/KissFM" },
+};
+const int STATION_COUNT = sizeof(stations) / sizeof(stations[0]);
+// ========================================================
+
+static const char* API_HOST = "api.openai.com";
+static const int   REC_RATE = 16000;
+static const size_t MAX_REC_BYTES = (size_t)REC_RATE * 2 * MAX_REC_SEC;
+static uint8_t* recBuf = nullptr;   // запис у PSRAM
+static size_t   recLen = 0;
+
+// Опис інструментів для моделі (аналог MCP-інструментів xiaozhi)
+static const char* TOOLS_JSON = R"JSON([
+ {"type":"function","function":{"name":"play_radio","description":"Увімкнути інтернет-радіо. Викликай, коли користувач просить увімкнути радіо чи станцію.",
+  "parameters":{"type":"object","properties":{"station":{"type":"string","description":"Номер станції зі списку (бажано) або її назва"}},"required":["station"]}}},
+ {"type":"function","function":{"name":"stop_radio","description":"Вимкнути радіо.","parameters":{"type":"object","properties":{}}}},
+ {"type":"function","function":{"name":"set_volume","description":"Встановити гучність динаміка від 0 до 20.",
+  "parameters":{"type":"object","properties":{"level":{"type":"integer","minimum":0,"maximum":20}},"required":["level"]}}}
+])JSON";
+
+// Якщо зображення перевернуте - замініть U8G2_R0 на U8G2_R2
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, PIN_OLED_SCL, PIN_OLED_SDA);
+WiFiMulti wifiMulti;
+Preferences prefs;
+
+AudioOutputI2S           *out  = nullptr;
+AudioFileSourceICYStream *rFile = nullptr;
+AudioFileSourceBuffer    *rBuff = nullptr;
+AudioGeneratorMP3        *rMp3  = nullptr;
+
+int      curStation  = 0;
+uint8_t  volume      = VOL_DEFAULT;
+bool     radioWanted = false;
+uint32_t radioRetryAt = 0;
+uint32_t lastWifiTry = 0;
+uint32_t lastDraw    = 0;
+bool     prefsDirty  = false;
+uint32_t prefsDirtyAt = 0;
+uint32_t volShownUntil = 0;
+bool     volDnPrev = false, volUpPrev = false;
+
+struct Turn { String role; String text; };
+std::vector<Turn> hist;
+const size_t HIST_MAX = 6;   // 3 пари запит/відповідь
+
+// ============================ ДИСПЛЕЙ ============================
+void drawWrapped(const String& s, int y, int lineH, int maxLines) {
+  int i = 0, line = 0;
+  String cur;
+  while (i < (int)s.length() && line < maxLines) {
+    int j = i + 1;
+    while (j < (int)s.length() && ((s[j] & 0xC0) == 0x80)) j++;       // межа символу UTF-8
+    String ch = s.substring(i, j);
+    if (ch == "\n") {
+      u8g2.drawUTF8(0, y + line * lineH, cur.c_str());
+      line++; cur = ""; i = j; continue;
+    }
+    if (u8g2.getUTF8Width((cur + ch).c_str()) > 128) {
+      u8g2.drawUTF8(0, y + line * lineH, cur.c_str());
+      line++; cur = "";
+    }
+    cur += ch;
+    i = j;
+  }
+  if (line < maxLines && cur.length()) u8g2.drawUTF8(0, y + line * lineH, cur.c_str());
+}
+
+void showStatus(const char* title, const String& detail = "") {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_7x13B_t_cyrillic);
+  u8g2.drawUTF8(0, 12, title);
+  u8g2.drawHLine(0, 15, 128);
+  u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+  drawWrapped(detail, 28, 12, 3);
+  u8g2.sendBuffer();
+}
+
+void drawIdle() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+  if (WiFi.status() != WL_CONNECTED) {
+    u8g2.drawUTF8(0, 10, "Wi-Fi: підключення...");
+  } else if (radioWanted) {
+    u8g2.drawUTF8(0, 10, stations[curStation].name);
+    u8g2.drawHLine(0, 13, 128);
+    u8g2.drawUTF8(0, 30, rMp3 ? "Радіо грає" : "Радіо: з'єднання...");
+    if (rBuff) {
+      char s[24];
+      snprintf(s, sizeof(s), "буфер %d%%", (int)((uint64_t)rBuff->getFillLevel() * 100 / RADIO_BUFFER));
+      u8g2.drawUTF8(0, 44, s);
+    }
+  } else {
+    u8g2.drawUTF8(0, 10, "Голосовий помічник");
+    u8g2.drawHLine(0, 13, 128);
+    u8g2.drawUTF8(0, 30, "Тримайте TALK і");
+    u8g2.drawUTF8(0, 43, WiFi.localIP().toString().c_str());
+  }
+  u8g2.drawFrame(0, 52, 100, 10);
+  u8g2.drawBox(2, 54, (96 * volume) / VOL_STEPS, 6);
+  char v[8];
+  snprintf(v, sizeof(v), "%2u", volume);
+  u8g2.drawStr(108, 61, v);
+  if (millis() < volShownUntil) u8g2.drawStr(60, 44, "VOL");
+  u8g2.sendBuffer();
+}
+
+// ============================ ГУЧНІСТЬ ============================
+void applyVolume() {
+  float x = (float)volume / VOL_STEPS;
+  out->SetGain(MAX_GAIN * x * x);
+}
+void markPrefs() { prefsDirty = true; prefsDirtyAt = millis(); }
+void setVolume(int v) {
+  if (v < 0) v = 0;
+  if (v > VOL_STEPS) v = VOL_STEPS;
+  volume = v;
+  applyVolume();
+  volShownUntil = millis() + 1500;
+  markPrefs();
+}
+
+// ============================ РАДІО ============================
+void stopRadioStream() {
+  if (rMp3)  { rMp3->stop(); delete rMp3;  rMp3  = nullptr; }
+  if (rBuff) { rBuff->close(); delete rBuff; rBuff = nullptr; }
+  if (rFile) { rFile->close(); delete rFile; rFile = nullptr; }
+}
+
+void startRadioStream() {
+  stopRadioStream();
+  showStatus("Радіо", stations[curStation].name);
+  rFile = new AudioFileSourceICYStream(stations[curStation].url);
+  if (!rFile->isOpen()) {
+    Serial.println("Радіо: не вдалося підключитись");
+    stopRadioStream();
+    radioRetryAt = millis() + 5000;
+    return;
+  }
+  rBuff = new AudioFileSourceBuffer(rFile, RADIO_BUFFER);
+  rMp3 = new AudioGeneratorMP3();
+  if (!rMp3->begin(rBuff, out)) {
+    Serial.println("Радіо: помилка декодера");
+    stopRadioStream();
+    radioRetryAt = millis() + 5000;
+  }
+}
+
+int findStation(String q) {
+  q.trim();
+  q.toLowerCase();                                   // лише ASCII, для кирилиці модель дає номер
+  if (q.length() && isDigit(q[0])) {
+    int n = q.toInt();
+    if (n >= 1 && n <= STATION_COUNT) return n - 1;
+  }
+  for (int i = 0; i < STATION_COUNT; i++) {
+    String nm = String(stations[i].name); nm.toLowerCase();
+    String al = String(stations[i].alias);
+    if (q.length() && (nm.indexOf(q) >= 0 || al.indexOf(q) >= 0 || q.indexOf(nm) >= 0)) return i;
+  }
+  return -1;
+}
+
+// ============================ HTTPS (OpenAI) ============================
+struct Resp { int status = 0; bool chunked = false; long len = -1; };
+
+String readLineBlock(WiFiClientSecure& c, uint32_t timeoutMs) {
+  String s;
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    if (c.available()) {
+      char ch = c.read();
+      if (ch == '\n') return s;
+      if (ch != '\r') s += ch;
+      t0 = millis();
+    } else if (!c.connected()) {
+      break;
+    } else {
+      delay(5);
+    }
+  }
+  return s;
+}
+
+bool readResponseHeaders(WiFiClientSecure& c, Resp& r) {
+  String st = readLineBlock(c, 60000);
+  if (!st.startsWith("HTTP/")) return false;
+  r.status = st.substring(9, 12).toInt();
+  while (true) {
+    String h = readLineBlock(c, 10000);
+    if (h.length() == 0) break;
+    h.toLowerCase();
+    if (h.startsWith("transfer-encoding:") && h.indexOf("chunked") >= 0) r.chunked = true;
+    else if (h.startsWith("content-length:")) r.len = h.substring(15).toInt();
+  }
+  return true;
+}
+
+bool writeAll(WiFiClientSecure& c, const uint8_t* p, size_t n) {
+  int stalls = 0;
+  while (n) {
+    size_t w = c.write(p, n);
+    if (w == 0) {
+      if (!c.connected() || ++stalls > 2000) return false;
+      delay(2);
+      continue;
+    }
+    stalls = 0; p += w; n -= w;
+  }
+  return true;
+}
+
+bool connectApi(WiFiClientSecure& c) {
+  c.setInsecure();
+  return c.connect(API_HOST, 443);
+}
+
+void sendRequestHead(WiFiClientSecure& c, const char* path, const String& contentType, size_t len) {
+  c.printf("POST %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\n"
+           "Content-Length: %u\r\nConnection: close\r\n\r\n",
+           path, API_HOST, cfgKey.c_str(), contentType.c_str(), (unsigned)len);
+}
+
+bool postJson(WiFiClientSecure& c, const char* path, const String& body, Resp& r) {
+  if (!connectApi(c)) return false;
+  sendRequestHead(c, path, "application/json", body.length());
+  if (!writeAll(c, (const uint8_t*)body.c_str(), body.length())) return false;
+  return readResponseHeaders(c, r);
+}
+
+// Читач тіла відповіді (враховує chunked). Працює і як джерело для MP3-декодера.
+class HttpBodySource : public AudioFileSource {
+public:
+  HttpBodySource(WiFiClientSecure& c, const Resp& r) : c_(c), chunked_(r.chunked), left_(r.len) {}
+  uint32_t read(void* data, uint32_t len) override { return readNonBlock(data, len); }
+  uint32_t readNonBlock(void* data, uint32_t len) override {
+    if (done_) return 0;
+    if (chunked_ && chunkLeft_ == 0) {
+      if (!c_.available()) { if (!c_.connected()) done_ = true; return 0; }
+      String l;
+      for (int i = 0; i < 3; i++) {                       // пропускаємо CRLF після попереднього чанка
+        l = readLineBlock(c_, 5000);
+        l.trim();
+        if (l.length()) break;
+      }
+      chunkLeft_ = strtol(l.c_str(), nullptr, 16);
+      if (chunkLeft_ <= 0) { done_ = true; return 0; }
+    }
+    int avail = c_.available();
+    if (avail <= 0) { if (!c_.connected()) done_ = true; return 0; }
+    long want = len;
+    if (chunked_ && want > chunkLeft_) want = chunkLeft_;
+    if (!chunked_ && left_ >= 0 && want > left_) want = left_;
+    if (want > avail) want = avail;
+    int r = c_.read((uint8_t*)data, want);
+    if (r <= 0) return 0;
+    if (chunked_) chunkLeft_ -= r;
+    else if (left_ >= 0) { left_ -= r; if (left_ == 0) done_ = true; }
+    pos_ += r;
+    return r;
+  }
+  bool seek(int32_t, int) override { return false; }
+  bool close() override { closed_ = true; done_ = true; return true; }
+  bool isOpen() override { return !closed_; }
+  uint32_t getSize() override { return 0; }
+  uint32_t getPos() override { return pos_; }
+  bool finished() const { return done_; }
+private:
+  WiFiClientSecure& c_;
+  bool chunked_;
+  long left_;
+  long chunkLeft_ = 0;
+  bool done_ = false, closed_ = false;
+  uint32_t pos_ = 0;
+};
+
+String readBodyString(WiFiClientSecure& c, const Resp& r, size_t maxBytes = 12000) {
+  HttpBodySource src(c, r);
+  String s;
+  uint8_t buf[256];
+  uint32_t t0 = millis();
+  while (!src.finished() && s.length() < maxBytes && millis() - t0 < 30000) {
+    uint32_t n = src.readNonBlock(buf, sizeof(buf));
+    if (n) { s.concat((const char*)buf, n); t0 = millis(); }
+    else delay(5);
+  }
+  return s;
+}
+
+void reportApiError(WiFiClientSecure& c, const Resp& r, const char* what) {
+  String body = readBodyString(c, r, 600);
+  Serial.printf("%s: HTTP %d %s\n", what, r.status, body.c_str());
+  String d = "HTTP " + String(r.status);
+  showStatus("Помилка API", d);
+  delay(2000);
+}
+
+// ============================ МІКРОФОН ============================
+void micStart() {
+  i2s_config_t cfg = {};
+  cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
+  cfg.sample_rate = REC_RATE;
+  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
+  cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  cfg.communication_format = (i2s_comm_format_t)I2S_COMM_FORMAT_I2S;
+  cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  cfg.dma_buf_count = 8;
+  cfg.dma_buf_len = 512;
+  cfg.use_apll = false;
+  i2s_driver_install(I2S_NUM_1, &cfg, 0, NULL);
+
+  i2s_pin_config_t pins = {};
+#if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 4
+  pins.mck_io_num = I2S_PIN_NO_CHANGE;
+#endif
+  pins.bck_io_num = PIN_MIC_SCK;
+  pins.ws_io_num = PIN_MIC_WS;
+  pins.data_out_num = I2S_PIN_NO_CHANGE;
+  pins.data_in_num = PIN_MIC_SD;
+  i2s_set_pin(I2S_NUM_1, &pins);
+}
+
+void micStop() { i2s_driver_uninstall(I2S_NUM_1); }
+
+// Записує у PSRAM, поки натиснута TALK. Повертає true, якщо запис достатньо довгий.
+bool recordWhileHeld() {
+  recLen = 0;
+  static int32_t raw[512];
+  int reads = 0;
+  uint32_t t0 = millis(), lastUi = 0;
+  micStart();
+  while (digitalRead(PIN_TALK) == LOW && recLen + 1024 <= MAX_REC_BYTES) {
+    size_t br = 0;
+    i2s_read(I2S_NUM_1, raw, sizeof(raw), &br, 100 / portTICK_PERIOD_MS);
+    if (++reads <= 3) continue;                       // відкидаємо стартовий шум і клацання кнопки
+    int n = br / 4;
+    int peak = 0;
+    int16_t* dst = (int16_t*)(recBuf + recLen);
+    for (int i = 0; i < n; i++) {
+      int32_t v = raw[i] >> MIC_SHIFT;
+      if (v > 32767) v = 32767;
+      if (v < -32768) v = -32768;
+      dst[i] = (int16_t)v;
+      int a = v < 0 ? -v : v;
+      if (a > peak) peak = a;
+    }
+    recLen += (size_t)n * 2;
+    if (millis() - lastUi > 150) {
+      lastUi = millis();
+      u8g2.clearBuffer();
+      u8g2.setFont(u8g2_font_7x13B_t_cyrillic);
+      u8g2.drawUTF8(0, 12, "Слухаю...");
+      u8g2.drawHLine(0, 15, 128);
+      u8g2.drawFrame(0, 30, 128, 14);
+      u8g2.drawBox(2, 32, (124 * peak) / 32768, 10);
+      char s[20];
+      snprintf(s, sizeof(s), "%.1f c", (millis() - t0) / 1000.0);
+      u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+      u8g2.drawStr(0, 60, s);
+      u8g2.sendBuffer();
+    }
+  }
+  micStop();
+  bool ok = (recLen >= (size_t)REC_RATE * 2 * MIN_REC_MS / 1000);
+  Serial.printf("Записано %u байт\n", (unsigned)recLen);
+  return ok;
+}
+
+// ============================ STT ============================
+void makeWavHeader(uint8_t* h, uint32_t pcmBytes, uint32_t rate) {
+  uint32_t byteRate = rate * 2, chunk = 36 + pcmBytes;
+  memcpy(h, "RIFF", 4);  memcpy(h + 4, &chunk, 4);  memcpy(h + 8, "WAVEfmt ", 8);
+  uint32_t fmtLen = 16; memcpy(h + 16, &fmtLen, 4);
+  uint16_t fmt = 1, ch = 1, align = 2, bits = 16;
+  memcpy(h + 20, &fmt, 2); memcpy(h + 22, &ch, 2);
+  memcpy(h + 24, &rate, 4); memcpy(h + 28, &byteRate, 4);
+  memcpy(h + 32, &align, 2); memcpy(h + 34, &bits, 2);
+  memcpy(h + 36, "data", 4); memcpy(h + 40, &pcmBytes, 4);
+}
+
+String transcribe() {
+  size_t pcmBytes = recLen;
+  if (!recBuf || pcmBytes == 0) return "";
+
+  String boundary = "----ESP32VoiceBoundary7MA4YWxkTrZu0gW";
+  String pre = String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + STT_MODEL + "\r\n";
+  if (strlen(STT_LANGUAGE)) {
+    pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n" + STT_LANGUAGE + "\r\n";
+  }
+  pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"rec.wav\"\r\n"
+         "Content-Type: audio/wav\r\n\r\n";
+  String post = String("\r\n--") + boundary + "--\r\n";
+  uint8_t wav[44];
+  makeWavHeader(wav, pcmBytes, REC_RATE);
+  size_t total = pre.length() + 44 + pcmBytes + post.length();
+
+  WiFiClientSecure c;
+  if (!connectApi(c)) { Serial.println("STT: немає з'єднання"); return ""; }
+  sendRequestHead(c, "/v1/audio/transcriptions", "multipart/form-data; boundary=" + boundary, total);
+  bool ok = writeAll(c, (const uint8_t*)pre.c_str(), pre.length()) && writeAll(c, wav, 44);
+  if (ok) ok = writeAll(c, recBuf, pcmBytes);
+  if (ok) ok = writeAll(c, (const uint8_t*)post.c_str(), post.length());
+  if (!ok) { Serial.println("STT: помилка відправки"); return ""; }
+
+  Resp r;
+  if (!readResponseHeaders(c, r)) return "";
+  if (r.status != 200) { reportApiError(c, r, "STT"); return ""; }
+  String body = readBodyString(c, r);
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return "";
+  String text = doc["text"] | "";
+  text.trim();
+  Serial.printf("Ви: %s\n", text.c_str());
+  return text;
+}
+
+// ============================ CHAT ============================
+struct ChatResult { String content; String tool; String arg; bool ok = false; };
+
+String systemPrompt() {
+  String s = "Ти голосовий помічник у маленькому пристрої з динаміком. Відповідай мовою користувача, "
+             "дуже коротко (одне-два речення), простими словами, без списків, емодзі та markdown. "
+             "Ти можеш вмикати й вимикати інтернет-радіо та змінювати гучність, використовуючи інструменти. "
+             "Станції радіо: ";
+  for (int i = 0; i < STATION_COUNT; i++) {
+    if (i) s += ", ";
+    s += String(i + 1) + "=" + stations[i].name;
+  }
+  s += ". Поточна гучність: " + String(volume) + " з " + String(VOL_STEPS) + ". Радіо зараз ";
+  if (radioWanted) s += String("увімкнено (") + stations[curStation].name + ").";
+  else s += "вимкнено.";
+  return s;
+}
+
+ChatResult chat(const String& userText) {
+  ChatResult res;
+  JsonDocument req;
+  req["model"] = CHAT_MODEL;
+  req["max_tokens"] = 200;
+  JsonArray msgs = req["messages"].to<JsonArray>();
+  JsonObject sys = msgs.add<JsonObject>();
+  sys["role"] = "system"; sys["content"] = systemPrompt();
+  for (auto& t : hist) {
+    JsonObject m = msgs.add<JsonObject>();
+    m["role"] = t.role; m["content"] = t.text;
+  }
+  JsonObject um = msgs.add<JsonObject>();
+  um["role"] = "user"; um["content"] = userText;
+  JsonDocument tools;
+  deserializeJson(tools, TOOLS_JSON);
+  req["tools"] = tools;
+  String body;
+  serializeJson(req, body);
+
+  WiFiClientSecure c;
+  Resp r;
+  if (!postJson(c, "/v1/chat/completions", body, r)) { Serial.println("Chat: немає з'єднання"); return res; }
+  if (r.status != 200) { reportApiError(c, r, "Chat"); return res; }
+  String rb = readBodyString(c, r);
+  JsonDocument doc;
+  if (deserializeJson(doc, rb)) { Serial.println("Chat: помилка JSON"); return res; }
+
+  JsonObject m = doc["choices"][0]["message"];
+  res.content = m["content"] | "";
+  JsonArray tc = m["tool_calls"];
+  if (!tc.isNull() && tc.size() > 0) {
+    res.tool = tc[0]["function"]["name"] | "";
+    const char* args = tc[0]["function"]["arguments"] | "{}";
+    JsonDocument a;
+    deserializeJson(a, args);
+    if (a["station"].is<const char*>()) res.arg = a["station"].as<String>();
+    else if (a["station"].is<int>())    res.arg = String(a["station"].as<int>());
+    else if (a["level"].is<int>())      res.arg = String(a["level"].as<int>());
+  }
+  res.ok = true;
+  Serial.printf("Помічник: %s [tool=%s arg=%s]\n", res.content.c_str(), res.tool.c_str(), res.arg.c_str());
+  return res;
+}
+
+void pushHistory(const String& user, const String& assistant) {
+  hist.push_back({"user", user});
+  hist.push_back({"assistant", assistant});
+  while (hist.size() > HIST_MAX) hist.erase(hist.begin());
+}
+
+// ============================ TTS ============================
+void speak(const String& text) {
+  if (!text.length()) return;
+  showStatus("Говорю", text);
+
+  JsonDocument req;
+  req["model"] = TTS_MODEL;
+  req["voice"] = TTS_VOICE;
+  req["input"] = text;
+  req["response_format"] = "mp3";
+  String body;
+  serializeJson(req, body);
+
+  WiFiClientSecure c;
+  Resp r;
+  if (!postJson(c, "/v1/audio/speech", body, r)) { Serial.println("TTS: немає з'єднання"); return; }
+  if (r.status != 200) { reportApiError(c, r, "TTS"); return; }
+
+  HttpBodySource src(c, r);
+  AudioFileSourceBuffer *b = new AudioFileSourceBuffer(&src, TTS_BUFFER);
+  AudioGeneratorMP3 *gen = new AudioGeneratorMP3();
+  if (gen->begin(b, out)) {
+    uint32_t t0 = millis();
+    while (gen->isRunning() && millis() - t0 < 45000) {
+      if (!gen->loop()) break;
+      if (src.finished() && b->getFillLevel() == 0) break;     // усе відтворено
+    }
+    delay(150);                                                // дати DMA дограти хвіст
+  }
+  gen->stop();
+  delete gen;
+  b->close();
+  delete b;
+}
+
+// ============================ ДІАЛОГ ============================
+void handleTalk() {
+  bool resumeRadio = radioWanted;
+  stopRadioStream();                       // звільняємо пам'ять і I2S-вихід
+
+  if (WiFi.status() != WL_CONNECTED) {
+    showStatus("Немає Wi-Fi", "Спробуйте пізніше");
+    delay(1500);
+  } else if (!recordWhileHeld()) {
+    showStatus("Надто коротко", "Тримайте кнопку, поки говорите");
+    delay(1200);
+  } else {
+    showStatus("Розпізнаю...");
+    String userText = transcribe();
+    if (userText.length() == 0) {
+      speak("Не розчув, повторіть, будь ласка.");
+    } else {
+      showStatus("Думаю...", userText);
+      ChatResult cr = chat(userText);
+      if (!cr.ok) {
+        speak("Вибачте, сталася помилка зв'язку.");
+      } else {
+        String say = cr.content;
+        if (cr.tool == "play_radio") {
+          int idx = findStation(cr.arg);
+          if (idx < 0) idx = curStation;
+          curStation = idx; radioWanted = true; resumeRadio = true; markPrefs();
+          if (!say.length()) say = String("Вмикаю ") + stations[idx].name;
+        } else if (cr.tool == "stop_radio") {
+          radioWanted = false; resumeRadio = false;
+          if (!say.length()) say = "Радіо вимкнено";
+        } else if (cr.tool == "set_volume") {
+          setVolume(cr.arg.toInt());
+          if (!say.length()) say = String("Гучність ") + volume;
+        }
+        pushHistory(userText, say);
+        speak(say);
+      }
+    }
+  }
+  while (digitalRead(PIN_TALK) == LOW) delay(10);   // чекаємо відпускання кнопки
+  if (resumeRadio && radioWanted) startRadioStream();
+}
+
+// ============================ SETUP / LOOP ============================
+// ============================ ПОРТАЛ НАЛАШТУВАНЬ ============================
+static String htmlEscape(const String& in) {
+  String o;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '&') o += "&amp;"; else if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;"; else if (c == '"') o += "&quot;"; else o += c;
+  }
+  return o;
+}
+
+void runConfigPortal() {
+  WebServer server(80);
+  DNSServer dns;
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_NAME, AP_PASS);
+  delay(300);
+  dns.start(53, "*", WiFi.softAPIP());
+
+  server.on("/save", HTTP_POST, [&]() {
+    String ssid = server.arg("ssid"), pass = server.arg("pass"), key = server.arg("key"), repo = server.arg("repo");
+    ssid.trim(); key.trim(); repo.trim();
+    if (ssid.length() == 0) { server.send(200, "text/html; charset=utf-8", "<meta name=viewport content='width=device-width'><p>Вкажіть назву Wi-Fi.</p><a href='/'>Назад</a>"); return; }
+    prefs.putString("ssid", ssid);
+    prefs.putString("pass", pass);
+    prefs.putString("repo", repo);
+    if (key.length()) prefs.putString("okey", key);          // порожнє поле = залишити старий ключ
+    server.send(200, "text/html; charset=utf-8", "<meta name=viewport content='width=device-width'><h3>Збережено</h3><p>Плата перезапускається...</p>");
+    delay(1500);
+    ESP.restart();
+  });
+  auto page = [&]() {
+    String h = "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+               "<title>Voice setup</title><style>body{font-family:sans-serif;max-width:420px;margin:20px auto;padding:0 12px}"
+               "input{width:100%;padding:10px;margin:6px 0 14px;box-sizing:border-box;font-size:16px}"
+               "button{padding:12px 20px;font-size:16px}</style><h2>Голосовий помічник</h2>"
+               "<form method=POST action=/save>"
+               "<label>Назва Wi-Fi (SSID)</label><input name=ssid value=\"" + htmlEscape(cfgSsid) + "\">"
+               "<label>Пароль Wi-Fi</label><input name=pass type=password>"
+               "<label>Ключ OpenAI (sk-...)</label><input name=key type=password placeholder=\"" +
+               String(cfgKey.length() ? "збережено - залиште порожнім, щоб не змінювати" : "sk-...") + "\">"
+               "<label>GitHub-репозиторій для оновлень (власник/назва, необов'язково)</label><input name=repo value=\"" + htmlEscape(cfgRepo) + "\" placeholder=\"user/voice-assistant\">"
+               "<button>Зберегти</button></form>";
+    server.send(200, "text/html; charset=utf-8", h);
+  };
+  server.on("/", HTTP_GET, page);
+  server.onNotFound(page);                                  // captive portal: будь-яка адреса відкриває форму
+  server.begin();
+
+  showStatus("Налаштування", String("Wi-Fi: ") + AP_NAME + "\nпароль " + AP_PASS + "\nhttp://192.168.4.1");
+  uint32_t t0 = millis();
+  while (millis() - t0 < 600000) {                          // 10 хв, далі перезапуск
+    dns.processNextRequest();
+    server.handleClient();
+    delay(2);
+  }
+  ESP.restart();
+}
+
+void loadConfig() {
+  cfgSsid = prefs.getString("ssid", "");
+  cfgPass = prefs.getString("pass", "");
+  cfgKey  = prefs.getString("okey", "");
+  cfgRepo = prefs.getString("repo", "");
+}
+
+// ============================ ОНОВЛЕННЯ ПО WI-FI (OTA) ============================
+void otaProgress(size_t done, size_t total) {
+  static uint32_t last = 0;
+  if (millis() - last < 300 && done < total) return;
+  last = millis();
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_7x13B_t_cyrillic);
+  u8g2.drawUTF8(0, 12, "Оновлення...");
+  u8g2.drawHLine(0, 15, 128);
+  u8g2.drawFrame(0, 30, 128, 14);
+  if (total) u8g2.drawBox(2, 32, (int)((uint64_t)124 * done / total), 10);
+  u8g2.sendBuffer();
+}
+
+// Завантажує прошивку з GitHub Release "latest" і встановлює її. Репозиторій має бути публічним.
+bool githubUpdate(String& msg) {
+  if (cfgRepo.indexOf('/') < 1) { msg = "Не вказано GitHub-репозиторій (власник/назва)"; return false; }
+  stopRadioStream();
+  String url = "https://github.com/" + cfgRepo + "/releases/download/latest/" + FW_ASSET;
+  Serial.println("OTA: " + url);
+  WiFiClientSecure c;
+  c.setInsecure();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  http.setTimeout(20000);
+  if (!http.begin(c, url)) { msg = "Не вдалося почати запит"; return false; }
+  int code = http.GET();
+  if (code != 200) { msg = "GitHub відповів: HTTP " + String(code) + " (перевірте репозиторій і що збірка завершилась)"; http.end(); return false; }
+  int len = http.getSize();
+  if (len < 100000) { msg = "Файл прошивки підозріло малий"; http.end(); return false; }
+  if (!Update.begin(len)) { msg = "Немає місця для оновлення (потрібна OTA-схема розділів)"; http.end(); return false; }
+  Update.onProgress(otaProgress);
+  size_t w = Update.writeStream(*http.getStreamPtr());
+  http.end();
+  if ((int)w != len) { Update.abort(); msg = "Завантажено лише " + String(w) + " з " + String(len) + " байт"; return false; }
+  if (!Update.end(true)) { msg = String("Помилка завершення: ") + Update.errorString(); return false; }
+  msg = "Оновлено. Перезапуск...";
+  return true;
+}
+
+void startWebServer() {
+  webSrv = new WebServer(80);
+  MDNS.begin("voice");                                       // http://voice.local (на Windows 7 потрібен Bonjour) - або за IP з екрана
+  auto authOk = []() -> bool {
+    if (webSrv->authenticate("admin", AP_PASS)) return true;   // логін admin, пароль = AP_PASS
+    webSrv->requestAuthentication();
+    return false;
+  };
+  webSrv->on("/", HTTP_GET, [authOk]() {
+    if (!authOk()) return;
+    String h = "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+               "<title>Voice</title><style>body{font-family:sans-serif;max-width:460px;margin:20px auto;padding:0 12px}"
+               "input,button{padding:10px;margin:6px 0;font-size:16px}</style><h2>Голосовий помічник</h2>";
+    h += String("<p>Версія: ") + FW_VERSION + "<br>IP: " + WiFi.localIP().toString() +
+         "<br>Станція: " + stations[curStation].name + "</p>";
+    h += "<h3>Оновити з GitHub</h3><p>Репозиторій: " + htmlEscape(cfgRepo.length() ? cfgRepo : String("(не вказано)")) + "</p>"
+         "<form method=POST action=/gh><button>Оновити з GitHub</button></form>";
+    h += "<h3>Оновити з файлу .bin</h3>"
+         "<form method=POST action=/update enctype='multipart/form-data'><input type=file name=fw accept='.bin'><br>"
+         "<button>Завантажити прошивку</button></form>"
+         "<p><small>Потрібен файл <b>*.ino.bin</b> (не merged).</small></p>";
+    webSrv->send(200, "text/html; charset=utf-8", h);
+  });
+  webSrv->on("/gh", HTTP_POST, [authOk]() {
+    if (!authOk()) return;
+    String msg;
+    bool ok = githubUpdate(msg);
+    webSrv->send(200, "text/html; charset=utf-8", "<meta charset=utf-8><meta name=viewport content='width=device-width'><p>" + htmlEscape(msg) + "</p><a href='/'>Назад</a>");
+    if (ok) { delay(1000); ESP.restart(); }
+    else showStatus("Помилка оновлення", msg);
+  });
+  webSrv->on("/update", HTTP_POST, [authOk]() {
+    if (!authOk()) return;
+    bool ok = !Update.hasError();
+    webSrv->send(200, "text/html; charset=utf-8", ok ? "<meta charset=utf-8><p>Готово, перезапуск...</p>" : "<meta charset=utf-8><p>Помилка оновлення</p><a href='/'>Назад</a>");
+    if (ok) { delay(1000); ESP.restart(); }
+  }, []() {
+    HTTPUpload& up = webSrv->upload();
+    if (up.status == UPLOAD_FILE_START) {
+      stopRadioStream();
+      Update.onProgress(otaProgress);
+      Update.begin(UPDATE_SIZE_UNKNOWN);
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+      Update.write(up.buf, up.currentSize);
+    } else if (up.status == UPLOAD_FILE_END) {
+      Update.end(true);
+    }
+  });
+  webSrv->begin();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_TALK, INPUT_PULLUP);
+  pinMode(PIN_VOL_DN, INPUT_PULLUP);
+  pinMode(PIN_VOL_UP, INPUT_PULLUP);
+
+  u8g2.begin();
+  u8g2.setBusClock(400000);
+  u8g2.enableUTF8Print();
+  showStatus("Запуск...");
+
+  recBuf = (uint8_t*)ps_malloc(MAX_REC_BYTES);
+  if (!recBuf) {
+    showStatus("Немає PSRAM", "Tools > PSRAM > OPI PSRAM");
+    while (true) delay(1000);
+  }
+
+  prefs.begin("voice", false);
+  curStation = prefs.getInt("st", 0);
+  if (curStation < 0 || curStation >= STATION_COUNT) curStation = 0;
+  volume = prefs.getUChar("vol", VOL_DEFAULT);
+  if (volume > VOL_STEPS) volume = VOL_DEFAULT;
+
+  out = new AudioOutputI2S();
+  out->SetPinout(PIN_SPK_BCLK, PIN_SPK_LRC, PIN_SPK_DOUT);
+  out->SetOutputModeMono(true);
+  applyVolume();
+
+  loadConfig();
+  bool forcePortal = (digitalRead(PIN_VOL_DN) == LOW);      // VOL- при вмиканні = налаштування
+  if (forcePortal || cfgSsid.length() == 0 || cfgKey.length() < 10) runConfigPortal();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  wifiMulti.addAP(cfgSsid.c_str(), cfgPass.c_str());
+  showStatus("Wi-Fi", cfgSsid);
+  uint32_t t0 = millis();
+  while (wifiMulti.run() != WL_CONNECTED && millis() - t0 < 25000) delay(200);
+  if (WiFi.status() != WL_CONNECTED) {
+    showStatus("Немає Wi-Fi", "Відкриваю налаштування");
+    delay(1500);
+    runConfigPortal();
+  }
+  startWebServer();
+  Serial.printf("Версія %s, IP %s\n", FW_VERSION, WiFi.localIP().toString().c_str());
+}
+
+void loop() {
+  if (webSrv) webSrv->handleClient();
+  if (digitalRead(PIN_TALK) == LOW) {
+    delay(30);
+    if (digitalRead(PIN_TALK) == LOW) handleTalk();
+  }
+
+  bool dn = (digitalRead(PIN_VOL_DN) == LOW), up = (digitalRead(PIN_VOL_UP) == LOW);
+  if (dn && !volDnPrev) setVolume((int)volume - 1);
+  if (up && !volUpPrev) setVolume((int)volume + 1);
+  volDnPrev = dn; volUpPrev = up;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (rMp3) stopRadioStream();
+    if (millis() - lastWifiTry > 5000) { lastWifiTry = millis(); wifiMulti.run(); }
+  } else if (radioWanted) {
+    if (rMp3 && rMp3->isRunning()) {
+      if (!rMp3->loop()) {                 // потік обірвався
+        stopRadioStream();
+        radioRetryAt = millis() + 3000;
+      }
+    } else if (millis() >= radioRetryAt) {
+      startRadioStream();
+    }
+  }
+
+  uint32_t now = millis();
+  if (now - lastDraw > 250) { lastDraw = now; drawIdle(); }
+
+  if (prefsDirty && now - prefsDirtyAt > 3000) {
+    prefsDirty = false;
+    prefs.putInt("st", curStation);
+    prefs.putUChar("vol", volume);
+  }
+}
