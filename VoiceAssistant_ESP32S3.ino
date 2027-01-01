@@ -109,6 +109,10 @@ Station stations[] = {
   { "Kiss FM",             "kiss",                              "http://online.kissfm.ua/KissFM" },
 };
 const int STATION_COUNT = sizeof(stations) / sizeof(stations[0]);
+
+// Типи для сигнатур функцій: мають бути оголошені ДО першої функції (автопрототипи Arduino)
+struct Resp { int status = 0; bool chunked = false; long len = -1; };
+struct ChatResult { String content; String tool; String arg; bool ok = false; };
 // ========================================================
 
 static const char* API_HOST = "api.openai.com";
@@ -269,7 +273,6 @@ int findStation(String q) {
 }
 
 // ============================ HTTPS (OpenAI) ============================
-struct Resp { int status = 0; bool chunked = false; long len = -1; };
 
 String readLineBlock(WiFiClientSecure& c, uint32_t timeoutMs) {
   String s;
@@ -522,7 +525,6 @@ String transcribe() {
 }
 
 // ============================ CHAT ============================
-struct ChatResult { String content; String tool; String arg; bool ok = false; };
 
 String systemPrompt() {
   String s = "Ти голосовий помічник у маленькому пристрої з динаміком. Відповідай мовою користувача, "
