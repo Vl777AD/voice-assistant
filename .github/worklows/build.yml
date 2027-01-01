@@ -1,0 +1,60 @@
+name: Build firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@2.0.17
+          arduino-cli lib install "ESP8266Audio@1.9.7" "U8g2" "ArduinoJson@7.2.1"
+
+      - name: Prepare sketch folder
+        run: |
+          # Якщо .ino завантажено просто в корінь репозиторію - кладемо його у папку з тією ж назвою
+          if [ -f VoiceAssistant_ESP32S3.ino ]; then
+            mkdir -p VoiceAssistant_ESP32S3
+            cp VoiceAssistant_ESP32S3.ino VoiceAssistant_ESP32S3/
+          fi
+          ls -la . VoiceAssistant_ESP32S3
+
+      - name: Compile
+        run: |
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=cdc,PartitionScheme=app3M_fat9M_16MB,FlashMode=qio" \
+            --export-binaries \
+            VoiceAssistant_ESP32S3
+          mkdir -p out
+          find VoiceAssistant_ESP32S3/build -name "*.bin" -exec cp {} out/ \;
+          ls -la out
+
+      - name: Upload as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out/*.bin
+
+      - name: Publish release "latest" (plate downloads the update from here)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest out/*.bin \
+            --title "latest" \
+            --notes "Automatic build of commit ${{ github.sha }}" \
+            --target ${{ github.sha }}
