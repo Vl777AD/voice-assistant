@@ -61,12 +61,14 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "2.1";
+const char* FW_VERSION = "2.3";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
 bool wakeOn = false;      // голосове звертання (зберігається в налаштуваннях, за замовчуванням вимкнено)
+bool wkLearning = false;       // іде навчання слова
 int  wkTplCount = 0;      // скільки відбитків слова-активатора навчено (0 = не навчено)
+bool micTestRequested = false; // запит на тест мікрофона з веб-сторінки
 bool learnRequested = false;   // запит на навчання слова з веб-сторінки
 bool talkArmed = false;   // кнопка TALK реагує лише після того, як її побачили відпущеною
 bool otaBusy = false;     // під час оновлення прошивки мікрофон не слухаємо
@@ -1172,7 +1174,7 @@ static bool wkMakeTemplate(int idx) {
   return true;
 }
 
-void learnWord() {
+static void learnWordInner() {
   stopRadioStream();
   if (wakeMicOn) { micStop(); wakeMicOn = false; }
   wkTplCount = 0;
@@ -1217,6 +1219,50 @@ void learnWord() {
   showStatus("Готово", "Слово запам'ятав");
   beep(660, 120); beep(880, 160);
   delay(1500);
+}
+
+void learnWord() {
+  wkLearning = true;
+  learnWordInner();
+  wkLearning = false;
+}
+
+// Тест мікрофона: 25 с показує на екрані живі рівні (AC - сигнал, DC - зсув, raw - сирий відлік)
+void micTest() {
+  stopRadioStream();
+  if (wakeMicOn) { micStop(); wakeMicOn = false; }
+  micStart();
+  static int32_t raw[512];
+  uint32_t t0 = millis(), lastUi = 0;
+  float dc = 0; bool init = false;
+  float acc = 0; int cnt = 0; int pk = 0;
+  int32_t lastRaw = 0;
+  while (millis() - t0 < 25000) {
+    if (webSrv) webSrv->handleClient();
+    size_t br = 0;
+    i2s_read(I2S_NUM_1, raw, sizeof(raw), &br, 100 / portTICK_PERIOD_MS);
+    int n = (int)(br / 4);
+    for (int i = 0; i < n; i++) {
+      float x = (float)(raw[i] >> MIC_SHIFT);
+      if (!init) { dc = x; init = true; }
+      dc += (x - dc) * 0.002f;
+      float y = x - dc;
+      float ay = y < 0 ? -y : y;
+      acc += ay; cnt++;
+      if ((int)ay > pk) pk = (int)ay;
+      lastRaw = raw[i];
+    }
+    if (millis() - lastUi > 400 && cnt > 0) {
+      lastUi = millis();
+      char hx[12]; snprintf(hx, sizeof(hx), "%08X", (unsigned)lastRaw);
+      String d = String("AC ") + (int)(acc / cnt) + "  пік " + pk + "  DC " + (int)dc + "  raw " + hx;
+      showStatus("Тест мікрофона", d);
+      acc = 0; cnt = 0; pk = 0;
+    }
+  }
+  micStop();
+  showStatus("Тест завершено");
+  delay(800);
 }
 
 void wakeStep() {
@@ -1432,13 +1478,14 @@ void startWebServer() {
     h += String("<h3>Голосове звертання</h3><p>Зараз: <b>") + (wakeOn ? "увімкнено" : "вимкнено") + "</b></p>"
          "<form method=POST action=/wake><input type=hidden name=on value=" + (wakeOn ? "0" : "1") + ">"
          "<button>" + (wakeOn ? "Вимкнути" : "Увімкнути") + "</button></form>";
-    h += String("<h3>Слово-активатор</h3><p>Навчено: <b>") + (wkTplCount ? "так" : "ні") + "</b>"
-         "<br>Остання відстань: " + String(wkLastDist, 1) + ", поріг: " + String(wkThr * WK_SENS_MUL[wkSens], 1) +
+    h += String("<h3>Слово-активатор</h3><p>") + (wkLearning ? "<b>Зараз іде навчання - дивіться на екран плати</b><br>" : "") + "Навчено: <b>" + (wkTplCount ? "так" : "ні") + "</b>"
+         "<br>Остання відстань: " + (wkLastDist > 1e6f || wkLastDist < 0 ? String("-") : String(wkLastDist, 1)) + ", поріг: " + String(wkThr * WK_SENS_MUL[wkSens], 1) +
          "<br>Рівень шуму: " + String((int)noiseFloor) + "</p>"
          "<form method=POST action=/learn><button>Навчити слово «Привіт, Робот»</button></form>"
          "<form method=POST action=/sens>Чутливість: <select name=v>";
     for (int q = 0; q < 5; q++) h += String("<option value=") + q + (q == wkSens ? " selected>" : ">") + (q + 1) + "</option>";
     h += "</select> <button>Зберегти</button></form><p><small>1 - рідше реагує, 5 - легше реагує.</small></p>";
+    h += "<form method=POST action=/mictest><button>Тест мікрофона (25 с, дивіться на екран плати)</button></form>";
     h += "<h3>Оновити з файлу .bin</h3>"
          "<form method=POST action=/update enctype='multipart/form-data'><input type=file name=fw accept='.bin'><br>"
          "<button>Завантажити прошивку</button></form>"
@@ -1455,6 +1502,12 @@ void startWebServer() {
   webSrv->on("/learn", HTTP_POST, [authOk]() {
     if (!authOk()) return;
     learnRequested = true;
+    webSrv->sendHeader("Location", "/");
+    webSrv->send(303);
+  });
+  webSrv->on("/mictest", HTTP_POST, [authOk]() {
+    if (!authOk()) return;
+    micTestRequested = true;
     webSrv->sendHeader("Location", "/");
     webSrv->send(303);
   });
@@ -1571,6 +1624,7 @@ void loop() {
     if (held) handleTalk();
   }
 
+  if (micTestRequested && !otaBusy) { micTestRequested = false; micTest(); }
   if (learnRequested && !otaBusy) { learnRequested = false; learnWord(); }
   if (WAKE_ENABLED && wakeOn && wkTplCount > 0 && !otaBusy && WiFi.status() == WL_CONNECTED && !radioWanted && millis() > wakeCooldownUntil) {
     wakeStep();
