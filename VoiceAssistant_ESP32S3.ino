@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.9";
+const char* FW_VERSION = "1.10";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -507,9 +507,15 @@ String readBodyString(WiFiClientSecure& c, const Resp& r, size_t maxBytes = 1200
 void reportApiError(WiFiClientSecure& c, const Resp& r, const char* what) {
   String body = readBodyString(c, r, 600);
   Serial.printf("%s: HTTP %d %s\n", what, r.status, body.c_str());
-  String d = "HTTP " + String(r.status);
-  showStatus("Помилка API", d);
-  delay(2000);
+  String d = String(what) + " HTTP " + String(r.status);
+  int mi = body.indexOf("\"message\"");                    // показуємо причину від сервера
+  if (mi < 0) mi = body.indexOf("\"error\"");
+  String msg = body;
+  if (mi >= 0) { msg = body.substring(mi + 9); msg.replace("\"", ""); msg.replace(":", " "); }
+  msg.trim();
+  if (msg.length() > 70) msg = msg.substring(0, 70);
+  showStatus("Помилка API", d + " " + msg);
+  delay(7000);
 }
 
 // ============================ МІКРОФОН ============================
