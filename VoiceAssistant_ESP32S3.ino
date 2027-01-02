@@ -61,10 +61,12 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.4";
+const char* FW_VERSION = "1.5";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
+bool wakeOn = false;      // голосове звертання (зберігається в налаштуваннях, за замовчуванням вимкнено)
+bool otaBusy = false;     // під час оновлення прошивки мікрофон не слухаємо
 const char* AP_NAME = "Voice-Setup";
 const char* AP_PASS = "voice1234";
 
@@ -301,7 +303,7 @@ void drawIdle() {
   } else {
     int ph = (millis() / 3500) % 3;
     if (ph == 0) title = "Голосовий помічник";
-    else if (ph == 1) title = WAKE_ENABLED ? String("Скажіть: Робот...") : String("Тримайте кнопку");
+    else if (ph == 1) title = (WAKE_ENABLED && wakeOn) ? String("Скажіть: Робот...") : String("Тримайте кнопку");
     else title = WiFi.localIP().toString();
     f = FACE_IDLE;
   }
@@ -591,7 +593,6 @@ String transcribe() {
   if (strlen(STT_LANGUAGE)) {
     pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n" + STT_LANGUAGE + "\r\n";
   }
-  pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nРобот, увімкни радіо.\r\n";
   pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"rec.wav\"\r\n"
          "Content-Type: audio/wav\r\n\r\n";
   String post = String("\r\n--") + boundary + "--\r\n";
@@ -863,6 +864,7 @@ bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
   uint32_t tStart = millis(), lastLoud = 0, lastUi = 0;
   float maxLevel = 0;
   while (true) {
+    if (webSrv) webSrv->handleClient();                     // веб-сторінка лишається доступною
     size_t br = 0;
     i2s_read(I2S_NUM_1, raw, sizeof(raw), &br, 100 / portTICK_PERIOD_MS);
     int n = br / 4;
@@ -904,7 +906,7 @@ bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
       if (now - lastLoud > 800 || recLen + 1024 > MAX_REC_BYTES) break;
     }
   }
-  return recLen >= (size_t)REC_RATE * 2 * 600 / 1000;         // мінімум 0,6 с
+  return recLen >= (size_t)REC_RATE * 2 * 900 / 1000;         // мінімум 0,9 с
 }
 
 void wakeStep() {
@@ -913,7 +915,7 @@ void wakeStep() {
   micStop(); wakeMicOn = false;
 
   uint32_t now = millis();
-  if (now - lastWakeStt < 2500) { wakeCooldownUntil = now + 500; return; }   // не частіше, ніж раз на 2,5 с
+  if (now - lastWakeStt < 4000) { wakeCooldownUntil = now + 500; return; }   // не частіше, ніж раз на 4 с
   lastWakeStt = now;
 
   drawFace(FACE_THINK, "Слухаю...");
@@ -924,7 +926,7 @@ void wakeStep() {
     int p = low.indexOf(WAKE_WORDS[i]);
     if (p >= 0 && p < 30 && (pos < 0 || p < pos)) { pos = p; wl = strlen(WAKE_WORDS[i]); }
   }
-  if (pos < 0) { Serial.printf("Ігнорую (без звертання): %s\n", text.c_str()); return; }
+  if (pos < 0) { Serial.printf("Ігнорую (без звертання): %s\n", text.c_str()); wakeCooldownUntil = millis() + 1000; return; }
 
   int e = pos + wl;                                        // пропускаємо закінчення слова: "роботе"
   while (e < (int)text.length()) {
@@ -1102,16 +1104,28 @@ void startWebServer() {
          "<br>Станція: " + stations[curStation].name + "</p>";
     h += "<h3>Оновити з GitHub</h3><p>Репозиторій: " + htmlEscape(cfgRepo.length() ? cfgRepo : String("(не вказано)")) + "</p>"
          "<form method=POST action=/gh><button>Оновити з GitHub</button></form>";
+    h += String("<h3>Голосове звертання</h3><p>Зараз: <b>") + (wakeOn ? "увімкнено" : "вимкнено") + "</b></p>"
+         "<form method=POST action=/wake><input type=hidden name=on value=" + (wakeOn ? "0" : "1") + ">"
+         "<button>" + (wakeOn ? "Вимкнути" : "Увімкнути") + "</button></form>";
     h += "<h3>Оновити з файлу .bin</h3>"
          "<form method=POST action=/update enctype='multipart/form-data'><input type=file name=fw accept='.bin'><br>"
          "<button>Завантажити прошивку</button></form>"
          "<p><small>Потрібен файл <b>*.ino.bin</b> (не merged).</small></p>";
     webSrv->send(200, "text/html; charset=utf-8", h);
   });
+  webSrv->on("/wake", HTTP_POST, [authOk]() {
+    if (!authOk()) return;
+    wakeOn = (webSrv->arg("on") == "1");
+    prefs.putBool("wake", wakeOn);
+    webSrv->sendHeader("Location", "/");
+    webSrv->send(303);
+  });
   webSrv->on("/gh", HTTP_POST, [authOk]() {
     if (!authOk()) return;
     String msg;
+    otaBusy = true;
     bool ok = githubUpdate(msg);
+    if (!ok) otaBusy = false;
     webSrv->send(200, "text/html; charset=utf-8", "<meta charset=utf-8><meta name=viewport content='width=device-width'><p>" + htmlEscape(msg) + "</p><a href='/'>Назад</a>");
     if (ok) { delay(1000); ESP.restart(); }
     else showStatus("Помилка оновлення", msg);
@@ -1119,11 +1133,13 @@ void startWebServer() {
   webSrv->on("/update", HTTP_POST, [authOk]() {
     if (!authOk()) return;
     bool ok = !Update.hasError();
+    if (!ok) otaBusy = false;
     webSrv->send(200, "text/html; charset=utf-8", ok ? "<meta charset=utf-8><p>Готово, перезапуск...</p>" : "<meta charset=utf-8><p>Помилка оновлення</p><a href='/'>Назад</a>");
     if (ok) { delay(1000); ESP.restart(); }
   }, []() {
     HTTPUpload& up = webSrv->upload();
     if (up.status == UPLOAD_FILE_START) {
+      otaBusy = true;
       stopRadioStream();
       Update.onProgress(otaProgress);
       Update.begin(UPDATE_SIZE_UNKNOWN);
@@ -1156,6 +1172,7 @@ void setup() {
   prefs.begin("voice", false);
   curStation = prefs.getInt("st", 0);
   if (curStation < 0 || curStation >= STATION_COUNT) curStation = 0;
+  wakeOn = prefs.getBool("wake", false);
   volume = prefs.getUChar("vol", VOL_DEFAULT);
   if (volume > VOL_STEPS) volume = VOL_DEFAULT;
 
@@ -1192,7 +1209,7 @@ void loop() {
     if (digitalRead(PIN_TALK) == LOW) handleTalk();
   }
 
-  if (WAKE_ENABLED && WiFi.status() == WL_CONNECTED && !radioWanted && millis() > wakeCooldownUntil) {
+  if (WAKE_ENABLED && wakeOn && !otaBusy && WiFi.status() == WL_CONNECTED && !radioWanted && millis() > wakeCooldownUntil) {
     wakeStep();
   } else if (wakeMicOn) {
     micStop(); wakeMicOn = false;
