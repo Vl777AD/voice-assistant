@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "2.5";
+const char* FW_VERSION = "2.6";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -101,11 +101,11 @@ const char* TTS_LANG     = "uk";                  // мова озвучки (Go
 const float   MAX_GAIN     = 1.0f;   // верхня межа підсилення динаміка
 const uint8_t VOL_STEPS    = 20;
 const uint8_t VOL_DEFAULT  = 14;
-const int     MIC_SHIFT    = 14;     // підсилення мікрофона: менше число = гучніше (16 = без підсилення)
+const int     MIC_SHIFT    = 13;     // підсилення мікрофона: менше число = гучніше (16 = без підсилення)
 const int     MAX_REC_SEC  = 12;
 const bool    WAKE_ENABLED   = true;     // реагувати на звертання голосом (без кнопки), коли радіо вимкнене
-const int     WAKE_SPEECH_LEVEL = 900;   // мін. гучність голосу для слова-активатора і команди (шум плати нижче)
-const int     WAKE_MIN_LEVEL = 350;      // поріг гучності для початку фрази (менше - чутливіше; більше - менше хибних спрацювань)
+const int     WAKE_SPEECH_LEVEL = 1000;   // мін. гучність голосу для слова-активатора і команди (шум плати нижче)
+const int     WAKE_MIN_LEVEL = 600;      // поріг гучності для початку фрази (менше - чутливіше; більше - менше хибних спрацювань)
 static const char* WAKE_WORDS[] = { "робот", "помічник", "помощник", "асистент", "ассистент" };
 static const int   WAKE_WORD_COUNT = sizeof(WAKE_WORDS) / sizeof(WAKE_WORDS[0]);
 const int     MIN_REC_MS   = 400;
@@ -517,6 +517,23 @@ String readBodyString(WiFiClientSecure& c, const Resp& r, size_t maxBytes = 1200
   return s;
 }
 
+static uint32_t cloudBlockedUntil = 0;      // до цього часу (millis) хмара відмовляє через ліміт
+
+static uint32_t parseWaitMs(const String& t) {   // "14m24s", "1h2m3s", "5.2s", "340ms"
+  float total = 0; size_t i = 0;
+  while (i < t.length()) {
+    String num;
+    while (i < t.length() && ((t[i] >= '0' && t[i] <= '9') || t[i] == '.')) num += t[i++];
+    if (!num.length() || i >= t.length()) break;
+    char u = t[i++];
+    float v = num.toFloat();
+    if (u == 'h') total += v * 3600000.0f;
+    else if (u == 'm') { if (i < t.length() && t[i] == 's') { total += v; i++; } else total += v * 60000.0f; }
+    else if (u == 's') total += v * 1000.0f;
+  }
+  return (uint32_t)total;
+}
+
 void reportApiError(WiFiClientSecure& c, const Resp& r, const char* what) {
   String body = readBodyString(c, r, 600);
   Serial.printf("%s: HTTP %d %s\n", what, r.status, body.c_str());
@@ -533,6 +550,8 @@ void reportApiError(WiFiClientSecure& c, const Resp& r, const char* what) {
     int pr = msg.indexOf(" per ");
     String kind = (pr >= 0) ? msg.substring(pr + 5, min((int)msg.length(), pr + 15)) : String("");
     msg = "Зачекайте " + tail + " (" + kind + ")";
+    uint32_t w = parseWaitMs(tail);
+    if (r.status == 429 && w > 0) cloudBlockedUntil = millis() + w + 5000;
   }
   if (msg.length() > 70) msg = msg.substring(0, 70);
   showStatus("Помилка API", d + " " + msg);
@@ -907,6 +926,15 @@ static String utf8Lower(const String& in) {
   return o;
 }
 
+// true, якщо хмара ще на паузі через ліміт: показуємо скільки чекати і нічого не відправляємо
+static bool cloudBlocked() {
+  if ((int32_t)(cloudBlockedUntil - millis()) <= 0) return false;
+  int mins = (int)((cloudBlockedUntil - millis()) / 60000) + 1;
+  showStatus("Ліміт Groq", (String("ще ~") + mins + " хв").c_str());
+  delay(2500);
+  return true;
+}
+
 // Слухає мікрофон (вже увімкнений) і записує одну фразу в recBuf. true - фразу записано.
 bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
   static int32_t raw[512];
@@ -917,6 +945,7 @@ bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
   float maxLevel = 0;
   while (true) {
     if (webSrv) webSrv->handleClient();                     // веб-сторінка лишається доступною
+    if (talkArmed && digitalRead(PIN_TALK) == LOW) return false;   // кнопка BOOT перериває прослуховування
     size_t br = 0;
     i2s_read(I2S_NUM_1, raw, sizeof(raw), &br, 100 / portTICK_PERIOD_MS);
     int n = br / 4;
@@ -941,7 +970,7 @@ bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
       if (level < noiseFloor) noiseFloor = noiseFloor * 0.85f + level * 0.15f;      // тихішає - швидко слідуємо
       else if (level < noiseFloor * 1.6f + 60) noiseFloor = noiseFloor * 0.995f + level * 0.005f; // росте повільно
       if (noiseFloor < 40) noiseFloor = 40;
-      if (noiseFloor > 1200) noiseFloor = 1200;
+      if (noiseFloor > 2400) noiseFloor = 2400;
       if (now - lastVadLog > 5000) {
         lastVadLog = now;
         Serial.printf("VAD: шум=%.0f, макс=%.0f, поріг=%.0f\n", noiseFloor, maxLevel, startThr);
@@ -1323,6 +1352,7 @@ void wakeStep() {
     memmove(recBuf, recBuf + (size_t)endSample * 2, remain);
     recLen = remain;
     if (recLoudness(0) < WAKE_SPEECH_LEVEL) { wakeCooldownUntil = millis() + 1500; return; }
+    if (cloudBlocked()) { wakeCooldownUntil = millis() + 5000; return; }
     drawFace(FACE_THINK, "Розпізнаю...");
     cmd = transcribe();
   } else {                                                  // сказано лише "Привіт, Робот" - чекаємо команду
@@ -1332,6 +1362,7 @@ void wakeStep() {
     bool ok = vadCapture(6000, true);
     micStop(); wakeMicOn = false;
     if (!ok || recLoudness(0) < WAKE_SPEECH_LEVEL) { wakeCooldownUntil = millis() + 2000; return; }
+    if (cloudBlocked()) { wakeCooldownUntil = millis() + 5000; return; }
     drawFace(FACE_THINK, "Розпізнаю...");
     cmd = transcribe();
   }
@@ -1350,6 +1381,8 @@ void handleTalk() {
   if (WiFi.status() != WL_CONNECTED) {
     drawFace(FACE_SAD, "Немає Wi-Fi");
     delay(1500);
+  } else if (cloudBlocked()) {
+    // ліміт хмари: пауза
   } else if (!recordWhileHeld()) {
     drawFace(FACE_SAD, "Надто коротко");
     delay(1200);
