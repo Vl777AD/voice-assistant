@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.7";
+const char* FW_VERSION = "1.8";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -93,9 +93,9 @@ const char* TTS_LANG     = "uk";                  // мова озвучки (Go
 #define PIN_OLED_SDA 41
 #define PIN_OLED_SCL 42
 
-const float   MAX_GAIN     = 0.5f;   // верхня межа підсилення динаміка
+const float   MAX_GAIN     = 1.0f;   // верхня межа підсилення динаміка
 const uint8_t VOL_STEPS    = 20;
-const uint8_t VOL_DEFAULT  = 8;
+const uint8_t VOL_DEFAULT  = 14;
 const int     MIC_SHIFT    = 14;     // підсилення мікрофона: менше число = гучніше (16 = без підсилення)
 const int     MAX_REC_SEC  = 12;
 const bool    WAKE_ENABLED   = true;     // реагувати на звертання голосом (без кнопки), коли радіо вимкнене
