@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.8";
+const char* FW_VERSION = "1.9";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -1219,6 +1219,7 @@ void loop() {
   if (digitalRead(PIN_TALK) == HIGH) {
     talkArmed = true;
   } else if (talkArmed && millis() > 8000) {              // перші 8 с після запуску кнопка ігнорується
+    showStatus("Кнопка BOOT", "натиснута");                // діагностика: плата бачить натискання
     bool held = true;                                      // кнопка має бути стабільно натиснута 200 мс
     for (int i = 0; i < 10 && held; i++) { delay(20); if (digitalRead(PIN_TALK) == HIGH) held = false; }
     if (held) handleTalk();
