@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.12";
+const char* FW_VERSION = "1.13";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -73,6 +73,7 @@ const char* AP_PASS = "voice1234";
 
 // Моделі Groq (безкоштовний ключ): змініть назву, якщо модель зникне зі списку Groq
 const char* STT_MODEL    = "whisper-large-v3";
+const char* STT_MODEL2   = "whisper-large-v3-turbo";   // запасна модель: у неї окремий ліміт Groq
 const char* STT_LANGUAGE = "uk";          // "" = автовизначення мови
 const char* CHAT_MODEL   = "openai/gpt-oss-20b";   // Groq; інструменти підтримуються
 const char* TTS_LANG     = "uk";                  // мова озвучки (Google Translate TTS)
@@ -81,12 +82,6 @@ const char* TTS_LANG     = "uk";                  // мова озвучки (Go
 #define PIN_SPK_BCLK 15
 #define PIN_SPK_LRC  16
 #define PIN_SPK_DOUT 7
-// Коли звук не грає, тримаємо лінії підсилювача на землі, щоб вони не ловили наводки
-static inline void quietSpk() {
-  pinMode(PIN_SPK_BCLK, OUTPUT); digitalWrite(PIN_SPK_BCLK, LOW);
-  pinMode(PIN_SPK_LRC, OUTPUT);  digitalWrite(PIN_SPK_LRC, LOW);
-  pinMode(PIN_SPK_DOUT, OUTPUT); digitalWrite(PIN_SPK_DOUT, LOW);
-}
 // Мікрофон (INMP441)
 #define PIN_MIC_SCK  5
 #define PIN_MIC_WS   4
@@ -170,6 +165,13 @@ std::vector<Turn> hist;
 const size_t HIST_MAX = 6;   // 3 пари запит/відповідь
 
 // ============================ ДИСПЛЕЙ ============================
+// Коли звук не грає, тримаємо лінії підсилювача на землі, щоб вони не ловили наводки
+static inline void quietSpk() {
+  pinMode(PIN_SPK_BCLK, OUTPUT); digitalWrite(PIN_SPK_BCLK, LOW);
+  pinMode(PIN_SPK_LRC, OUTPUT);  digitalWrite(PIN_SPK_LRC, LOW);
+  pinMode(PIN_SPK_DOUT, OUTPUT); digitalWrite(PIN_SPK_DOUT, LOW);
+}
+
 void drawWrapped(const String& s, int y, int lineH, int maxLines) {
   int i = 0, line = 0;
   String cur;
@@ -605,12 +607,13 @@ void makeWavHeader(uint8_t* h, uint32_t pcmBytes, uint32_t rate) {
   memcpy(h + 36, "data", 4); memcpy(h + 40, &pcmBytes, 4);
 }
 
-String transcribe() {
+String transcribeOnce(const char* model, bool last, int& status) {
+  status = 0;
   size_t pcmBytes = recLen;
   if (!recBuf || pcmBytes == 0) return "";
 
   String boundary = "----ESP32VoiceBoundary7MA4YWxkTrZu0gW";
-  String pre = String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + STT_MODEL + "\r\n";
+  String pre = String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + model + "\r\n";
   if (strlen(STT_LANGUAGE)) {
     pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n" + STT_LANGUAGE + "\r\n";
   }
@@ -631,7 +634,8 @@ String transcribe() {
 
   Resp r;
   if (!readResponseHeaders(c, r)) return "";
-  if (r.status != 200) { reportApiError(c, r, "STT"); return ""; }
+  status = r.status;
+  if (r.status != 200) { if (last || r.status != 429) reportApiError(c, r, "STT"); return ""; }
   String body = readBodyString(c, r);
   JsonDocument doc;
   if (deserializeJson(doc, body)) return "";
@@ -639,6 +643,17 @@ String transcribe() {
   text.trim();
   Serial.printf("Ви: %s\n", text.c_str());
   return text;
+}
+
+// Розпізнавання з запасною моделлю, якщо основну обмежено (429)
+String transcribe() {
+  int st = 0;
+  String t = transcribeOnce(STT_MODEL, false, st);
+  if (st == 429) {
+    Serial.println("STT: ліміт основної моделі, пробую турбо");
+    t = transcribeOnce(STT_MODEL2, true, st);
+  }
+  return t;
 }
 
 // ============================ CHAT ============================
