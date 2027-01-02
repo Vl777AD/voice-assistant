@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.2";
+const char* FW_VERSION = "1.3";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -111,6 +111,7 @@ Station stations[] = {
 const int STATION_COUNT = sizeof(stations) / sizeof(stations[0]);
 
 // Типи для сигнатур функцій: мають бути оголошені ДО першої функції (автопрототипи Arduino)
+enum Face { FACE_IDLE, FACE_LISTEN, FACE_THINK, FACE_SPEAK, FACE_HAPPY, FACE_SAD };
 struct Resp { int status = 0; bool chunked = false; long len = -1; };
 struct ChatResult { String content; String tool; String arg; bool ok = false; };
 // ========================================================
@@ -187,32 +188,128 @@ void showStatus(const char* title, const String& detail = "") {
   u8g2.sendBuffer();
 }
 
-void drawIdle() {
-  u8g2.clearBuffer();
-  u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-  if (WiFi.status() != WL_CONNECTED) {
-    u8g2.drawUTF8(0, 10, "Wi-Fi: підключення...");
-  } else if (radioWanted) {
-    u8g2.drawUTF8(0, 10, stations[curStation].name);
-    u8g2.drawHLine(0, 13, 128);
-    u8g2.drawUTF8(0, 30, rMp3 ? "Радіо грає" : "Радіо: з'єднання...");
-    if (rBuff) {
-      char s[24];
-      snprintf(s, sizeof(s), "буфер %d%%", (int)((uint64_t)rBuff->getFillLevel() * 100 / RADIO_BUFFER));
-      u8g2.drawUTF8(0, 44, s);
+// ============================ ОБЛИЧЧЯ РОБОТА ============================
+// Верхні 16 рядків - заголовок (жовта зона на двокольоровому екрані), нижче - обличчя.
+static void drawEye(int cx, int cy, int w, int h) { u8g2.drawRBox(cx - w / 2, cy - h / 2, w, h, 5); }
+static void drawPupil(int cx, int cy, int r) {
+  u8g2.setDrawColor(0); u8g2.drawDisc(cx, cy, r); u8g2.setDrawColor(1);
+}
+
+static void paintMouth(Face f, bool open, int level) {
+  switch (f) {
+    case FACE_SPEAK:
+      if (open) u8g2.drawRBox(52, 45, 24, 14, 5); else u8g2.drawRBox(52, 51, 24, 5, 2);
+      break;
+    case FACE_LISTEN: {
+      int r = 3 + (level * 8) / 32768;
+      if (r > 11) r = 11;
+      u8g2.drawCircle(64, 53, r);
+      break;
     }
-  } else {
-    u8g2.drawUTF8(0, 10, "Голосовий помічник");
-    u8g2.drawHLine(0, 13, 128);
-    u8g2.drawUTF8(0, 30, "Тримайте TALK і");
-    u8g2.drawUTF8(0, 43, WiFi.localIP().toString().c_str());
+    case FACE_THINK: {
+      u8g2.drawHLine(54, 54, 14);
+      int n = (millis() / 350) % 4;
+      for (int i = 0; i < n; i++) u8g2.drawDisc(78 + i * 8, 54, 2);
+      break;
+    }
+    case FACE_HAPPY:
+      u8g2.drawCircle(64, 45, 13, U8G2_DRAW_LOWER_LEFT | U8G2_DRAW_LOWER_RIGHT);
+      u8g2.drawCircle(64, 46, 13, U8G2_DRAW_LOWER_LEFT | U8G2_DRAW_LOWER_RIGHT);
+      break;
+    case FACE_SAD:
+      u8g2.drawCircle(64, 63, 9, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
+      u8g2.drawCircle(64, 63, 8, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
+      break;
+    default:
+      u8g2.drawCircle(64, 48, 9, U8G2_DRAW_LOWER_LEFT | U8G2_DRAW_LOWER_RIGHT);
+      break;
   }
-  u8g2.drawFrame(0, 52, 100, 10);
-  u8g2.drawBox(2, 54, (96 * volume) / VOL_STEPS, 6);
-  char v[8];
-  snprintf(v, sizeof(v), "%2u", volume);
-  u8g2.drawStr(108, 61, v);
-  if (millis() < volShownUntil) u8g2.drawStr(60, 44, "VOL");
+}
+
+static void paintFace(Face f, bool open, int level) {
+  const int ex1 = 36, ex2 = 92, ey = 34;
+  switch (f) {
+    case FACE_LISTEN:
+      drawEye(ex1, ey, 26, 26); drawEye(ex2, ey, 26, 26);
+      drawPupil(ex1, ey, 5); drawPupil(ex2, ey, 5);
+      break;
+    case FACE_THINK:
+      drawEye(ex1, ey, 24, 24); drawEye(ex2, ey, 24, 24);
+      drawPupil(ex1 + 5, ey - 5, 6); drawPupil(ex2 + 5, ey - 5, 6);
+      break;
+    case FACE_HAPPY:                                   // очі-дужки ^ ^
+      for (int r = 8; r <= 10; r++) {
+        u8g2.drawCircle(ex1, ey + 6, r, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
+        u8g2.drawCircle(ex2, ey + 6, r, U8G2_DRAW_UPPER_LEFT | U8G2_DRAW_UPPER_RIGHT);
+      }
+      break;
+    case FACE_SAD:
+      drawEye(ex1, ey + 2, 20, 16); drawEye(ex2, ey + 2, 20, 16);
+      drawPupil(ex1, ey + 6, 4); drawPupil(ex2, ey + 6, 4);
+      u8g2.drawDisc(ex2 + 12, ey + 16, 2);             // сльозинка
+      break;
+    default: {                                          // IDLE і SPEAK: очі з морганням
+      bool blink = (f == FACE_IDLE) && (millis() % 4200 < 300);
+      if (blink) { u8g2.drawRBox(ex1 - 10, ey - 1, 20, 3, 1); u8g2.drawRBox(ex2 - 10, ey - 1, 20, 3, 1); }
+      else { drawEye(ex1, ey, 20, 22); drawEye(ex2, ey, 20, 22); }
+      break;
+    }
+  }
+  paintMouth(f, open, level);
+}
+
+static void drawTitle(const char* title) {
+  u8g2.setFont(u8g2_font_7x13_t_cyrillic);
+  if (u8g2.getUTF8Width(title) > 128) u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+  u8g2.drawUTF8(0, 12, title);
+  u8g2.drawHLine(0, 15, 128);
+}
+
+void drawFace(Face f, const char* title, bool open = false, int level = 0) {
+  u8g2.clearBuffer();
+  drawTitle(title);
+  paintFace(f, open, level);
+  u8g2.sendBuffer();
+}
+
+// Швидке оновлення лише рота під час озвучки (малий обсяг даних, щоб не переривати звук)
+void speakFaceTick() {
+  static uint32_t last = 0;
+  static bool open = false;
+  uint32_t n = millis();
+  if (n - last < 170) return;
+  last = n;
+  open = !open;
+  u8g2.setDrawColor(0);
+  u8g2.drawBox(40, 40, 48, 24);
+  u8g2.setDrawColor(1);
+  paintMouth(FACE_SPEAK, open, 0);
+  u8g2.updateDisplayArea(5, 5, 6, 3);
+}
+
+void drawIdle() {
+  String title;
+  Face f;
+  if (WiFi.status() != WL_CONNECTED) {
+    title = "Wi-Fi..."; f = FACE_SAD;
+  } else if (radioWanted) {
+    title = stations[curStation].name; f = FACE_HAPPY;
+  } else {
+    title = ((millis() / 4000) % 2) ? WiFi.localIP().toString() : String("Голосовий помічник");
+    f = FACE_IDLE;
+  }
+  u8g2.clearBuffer();
+  drawTitle(title.c_str());
+  paintFace(f, false, 0);
+  if (millis() < volShownUntil) {                      // смужка гучності поверх рота
+    u8g2.setDrawColor(0); u8g2.drawBox(0, 50, 128, 14); u8g2.setDrawColor(1);
+    u8g2.drawFrame(0, 52, 100, 10);
+    u8g2.drawBox(2, 54, (96 * volume) / VOL_STEPS, 6);
+    char v[8];
+    snprintf(v, sizeof(v), "%2u", volume);
+    u8g2.setFont(u8g2_font_6x12_t_cyrillic);
+    u8g2.drawStr(108, 61, v);
+  }
   u8g2.sendBuffer();
 }
 
@@ -457,17 +554,7 @@ bool recordWhileHeld() {
     recLen += (size_t)n * 2;
     if (millis() - lastUi > 150) {
       lastUi = millis();
-      u8g2.clearBuffer();
-      u8g2.setFont(u8g2_font_7x13_t_cyrillic);
-      u8g2.drawUTF8(0, 12, "Слухаю...");
-      u8g2.drawHLine(0, 15, 128);
-      u8g2.drawFrame(0, 30, 128, 14);
-      u8g2.drawBox(2, 32, (124 * peak) / 32768, 10);
-      char s[20];
-      snprintf(s, sizeof(s), "%.1f c", (millis() - t0) / 1000.0);
-      u8g2.setFont(u8g2_font_6x12_t_cyrillic);
-      u8g2.drawStr(0, 60, s);
-      u8g2.sendBuffer();
+      drawFace(FACE_LISTEN, "Слухаю...", false, peak);
     }
   }
   micStop();
@@ -627,6 +714,7 @@ bool speakChunk(const String& chunk) {
     uint32_t t0 = millis();
     while (gen->isRunning() && millis() - t0 < 30000) {
       if (!gen->loop()) break;
+      speakFaceTick();
       if (src.finished() && b->getFillLevel() == 0) break;     // усе відтворено
     }
     delay(150);                                                // дати DMA дограти хвіст
@@ -640,7 +728,7 @@ bool speakChunk(const String& chunk) {
 
 void speak(const String& text) {
   if (!text.length()) return;
-  showStatus("Говорю", text);
+  drawFace(FACE_SPEAK, "Говорю");
 
   const size_t MAXC = 170;
   String rest = text;
@@ -677,18 +765,18 @@ void handleTalk() {
   stopRadioStream();                       // звільняємо пам'ять і I2S-вихід
 
   if (WiFi.status() != WL_CONNECTED) {
-    showStatus("Немає Wi-Fi", "Спробуйте пізніше");
+    drawFace(FACE_SAD, "Немає Wi-Fi");
     delay(1500);
   } else if (!recordWhileHeld()) {
-    showStatus("Надто коротко", "Тримайте кнопку, поки говорите");
+    drawFace(FACE_SAD, "Надто коротко");
     delay(1200);
   } else {
-    showStatus("Розпізнаю...");
+    drawFace(FACE_THINK, "Розпізнаю...");
     String userText = transcribe();
     if (userText.length() == 0) {
       speak("Не розчув, повторіть, будь ласка.");
     } else {
-      showStatus("Думаю...", userText);
+      drawFace(FACE_THINK, "Думаю...");
       ChatResult cr = chat(userText);
       if (!cr.ok) {
         speak("Вибачте, сталася помилка зв'язку.");
