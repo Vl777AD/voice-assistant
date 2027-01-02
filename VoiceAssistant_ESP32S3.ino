@@ -61,11 +61,13 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.13";
+const char* FW_VERSION = "2.0";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
 bool wakeOn = false;      // голосове звертання (зберігається в налаштуваннях, за замовчуванням вимкнено)
+int  wkTplCount = 0;      // скільки відбитків слова-активатора навчено (0 = не навчено)
+bool learnRequested = false;   // запит на навчання слова з веб-сторінки
 bool talkArmed = false;   // кнопка TALK реагує лише після того, як її побачили відпущеною
 bool otaBusy = false;     // під час оновлення прошивки мікрофон не слухаємо
 const char* AP_NAME = "Voice-Setup";
@@ -312,7 +314,7 @@ void drawIdle() {
   } else {
     int ph = (millis() / 3500) % 3;
     if (ph == 0) title = "Голосовий помічник";
-    else if (ph == 1) title = (WAKE_ENABLED && wakeOn) ? String("Скажіть: Робот...") : String("Тримайте кнопку");
+    else if (ph == 1) title = (WAKE_ENABLED && wakeOn && wkTplCount > 0) ? String("Привіт, Робот...") : String("Тримайте кнопку");
     else title = WiFi.localIP().toString();
     f = FACE_IDLE;
   }
@@ -945,38 +947,310 @@ bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
   return recLen >= (size_t)REC_RATE * 2 * 900 / 1000;         // мінімум 0,9 с
 }
 
+// ---------- Локальне слово-активатор "Привіт, Робот" (без хмари) ----------
+// Плата вчиться слову від вашого голосу: 3 записи -> "відбитки" (MFCC). Далі кожну фразу
+// порівнюємо з відбитками методом DTW. У хмару йде лише команда після слова-активатора.
+static const int WK_FFT = 512, WK_HOP = 256, WK_MEL = 24, WK_NC = 12, WK_MAXF = 140, WK_TPL_MAX = 3;
+static const float WK_SENS_MUL[5] = { 0.8f, 0.9f, 1.0f, 1.15f, 1.3f };
+static float *wkWin = nullptr, *wkCos = nullptr, *wkSin = nullptr, *wkMelW = nullptr, *wkDct = nullptr;
+static float *wkUtt = nullptr, *wkUttN = nullptr;
+static int   wkMelLo[WK_MEL], wkMelHi[WK_MEL];
+static float *wkTpl[WK_TPL_MAX] = { nullptr, nullptr, nullptr };
+static int   wkTplLen[WK_TPL_MAX] = { 0, 0, 0 };
+static float wkThr = 0, wkLastDist = -1;
+static int   wkSens = 2;
+
+static void wkInit() {
+  const int NB = WK_FFT / 2 + 1;
+  wkWin  = (float*)ps_malloc(sizeof(float) * WK_FFT);
+  wkCos  = (float*)ps_malloc(sizeof(float) * WK_FFT / 2);
+  wkSin  = (float*)ps_malloc(sizeof(float) * WK_FFT / 2);
+  wkMelW = (float*)ps_malloc(sizeof(float) * WK_MEL * NB);
+  wkDct  = (float*)ps_malloc(sizeof(float) * WK_NC * WK_MEL);
+  wkUtt  = (float*)ps_malloc(sizeof(float) * WK_MAXF * WK_NC);
+  wkUttN = (float*)ps_malloc(sizeof(float) * WK_MAXF * WK_NC);
+  if (!wkWin || !wkCos || !wkSin || !wkMelW || !wkDct || !wkUtt || !wkUttN) return;
+  for (int i = 0; i < WK_FFT; i++) wkWin[i] = 0.54f - 0.46f * cosf(2.0f * 3.14159265f * i / (WK_FFT - 1));
+  for (int k = 0; k < WK_FFT / 2; k++) { wkCos[k] = cosf(2.0f * 3.14159265f * k / WK_FFT); wkSin[k] = sinf(2.0f * 3.14159265f * k / WK_FFT); }
+  float mlo = 2595.0f * log10f(1.0f + 100.0f / 700.0f), mhi = 2595.0f * log10f(1.0f + 7600.0f / 700.0f);
+  float edge[WK_MEL + 2];
+  for (int m = 0; m < WK_MEL + 2; m++) {
+    float mel = mlo + (mhi - mlo) * m / (WK_MEL + 1);
+    edge[m] = 700.0f * (powf(10.0f, mel / 2595.0f) - 1.0f);
+  }
+  for (int m = 0; m < WK_MEL; m++) {
+    float lo = edge[m], ce = edge[m + 1], hi = edge[m + 2];
+    wkMelLo[m] = NB; wkMelHi[m] = 0;
+    for (int k = 0; k < NB; k++) {
+      float f = (float)k * REC_RATE / WK_FFT, w = 0;
+      if (f > lo && f < ce) w = (f - lo) / (ce - lo);
+      else if (f >= ce && f < hi) w = (hi - f) / (hi - ce);
+      wkMelW[m * NB + k] = w;
+      if (w > 0) { if (k < wkMelLo[m]) wkMelLo[m] = k; if (k > wkMelHi[m]) wkMelHi[m] = k; }
+    }
+    if (wkMelLo[m] > wkMelHi[m]) { wkMelLo[m] = 0; wkMelHi[m] = 0; }
+  }
+  for (int c = 0; c < WK_NC; c++)
+    for (int m = 0; m < WK_MEL; m++) wkDct[c * WK_MEL + m] = cosf(3.14159265f * (c + 1) * (m + 0.5f) / WK_MEL);
+}
+
+static void wkFFT(float* re, float* im) {
+  const int N = WK_FFT;
+  for (int i = 1, j = 0; i < N; i++) {
+    int bit = N >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { float t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (int len = 2; len <= N; len <<= 1) {
+    int step = N / len;
+    for (int i = 0; i < N; i += len) {
+      for (int k = 0; k < len / 2; k++) {
+        float wr = wkCos[k * step], wi = -wkSin[k * step];
+        int a = i + k, b = i + k + len / 2;
+        float xr = re[b] * wr - im[b] * wi;
+        float xi = re[b] * wi + im[b] * wr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi;
+        re[a] += xr; im[a] += xi;
+      }
+    }
+  }
+}
+
+// MFCC-ознаки: out[T*WK_NC], eng[T] - лог-енергія кадру. Повертає кількість кадрів.
+static int wkFeatures(const int16_t* pcm, int n, float* out, float* eng, int maxF) {
+  static float re[WK_FFT], im[WK_FFT];
+  const int NB = WK_FFT / 2 + 1;
+  int T = 0;
+  for (int s = 0; s + WK_FFT <= n && T < maxF; s += WK_HOP) {
+    float e = 0;
+    for (int i = 0; i < WK_FFT; i++) {
+      float x = pcm[s + i];
+      float prev = (s + i > 0) ? (float)pcm[s + i - 1] : 0.0f;
+      re[i] = (x - 0.97f * prev) * wkWin[i];
+      im[i] = 0;
+      e += x * x;
+    }
+    eng[T] = logf(e / WK_FFT + 1.0f);
+    wkFFT(re, im);
+    float mel[WK_MEL];
+    for (int m = 0; m < WK_MEL; m++) {
+      const float* w = wkMelW + m * NB;
+      float acc = 0;
+      for (int k = wkMelLo[m]; k <= wkMelHi[m]; k++) acc += w[k] * (re[k] * re[k] + im[k] * im[k]);
+      mel[m] = logf(acc + 1.0f);
+    }
+    for (int c = 0; c < WK_NC; c++) {
+      float a = 0;
+      const float* d = wkDct + c * WK_MEL;
+      for (int m = 0; m < WK_MEL; m++) a += d[m] * mel[m];
+      out[T * WK_NC + c] = a;
+    }
+    T++;
+  }
+  return T;
+}
+
+// Віднімаємо середнє по перших cnt кадрах (прибирає вплив мікрофона й гучності)
+static void wkCmn(float* f, int T, int cnt) {
+  if (cnt > T) cnt = T;
+  if (cnt < 1) return;
+  for (int c = 0; c < WK_NC; c++) {
+    float m = 0;
+    for (int t = 0; t < cnt; t++) m += f[t * WK_NC + c];
+    m /= cnt;
+    for (int t = 0; t < T; t++) f[t * WK_NC + c] -= m;
+  }
+}
+
+// DTW з вільним кінцем: шаблон tpl (Nt кадрів) проти початку фрази utt (Nu кадрів).
+// Повертає мінімальну нормовану відстань; endFrame - кадр фрази, де закінчується слово.
+static float wkDtw(const float* tpl, int Nt, const float* utt, int Nu, int& endFrame) {
+  static float prevRow[WK_MAXF], curRow[WK_MAXF];
+  const float INF = 1e30f;
+  float best = INF;
+  endFrame = -1;
+  for (int i = 0; i < Nt; i++) {
+    for (int j = 0; j < Nu; j++) {
+      if (j > 2 * i + 12 || i > 2 * j + 12) { curRow[j] = INF; continue; }
+      float d = 0;
+      for (int c = 0; c < WK_NC; c++) { float x = tpl[i * WK_NC + c] - utt[j * WK_NC + c]; d += x * x; }
+      d = sqrtf(d);
+      float m;
+      if (i == 0 && j == 0) m = 2.0f * d;
+      else {
+        float c1 = (i > 0 && j > 0) ? prevRow[j - 1] + 2.0f * d : INF;
+        float c2 = (i > 0) ? prevRow[j] + d : INF;
+        float c3 = (j > 0) ? curRow[j - 1] + d : INF;
+        m = c1; if (c2 < m) m = c2; if (c3 < m) m = c3;
+        if (m > 1e29f) m = INF;
+      }
+      curRow[j] = m;
+      if (i == Nt - 1 && m < INF) {
+        float nd = m / (float)(Nt + j + 1);
+        if (nd < best) { best = nd; endFrame = j; }
+      }
+    }
+    memcpy(prevRow, curRow, sizeof(float) * Nu);
+  }
+  return best;
+}
+
+static void wkSave() {
+  for (int k = 0; k < WK_TPL_MAX; k++) {
+    if (!wkTpl[k]) return;
+    int cnt = wkTplLen[k] * WK_NC;
+    int16_t* q = (int16_t*)malloc(cnt * 2);
+    if (!q) return;
+    for (int i = 0; i < cnt; i++) {
+      float v = wkTpl[k][i] * 256.0f;
+      if (v > 32767) v = 32767;
+      if (v < -32768) v = -32768;
+      q[i] = (int16_t)v;
+    }
+    char key[8]; snprintf(key, sizeof(key), "wk%d", k);
+    prefs.putBytes(key, q, cnt * 2);
+    free(q);
+  }
+  prefs.putFloat("wthr", wkThr);
+  prefs.putUChar("wsens", (uint8_t)wkSens);
+}
+
+static void wkLoad() {
+  wkTplCount = 0;
+  wkThr = prefs.getFloat("wthr", 0);
+  wkSens = prefs.getUChar("wsens", 2);
+  if (wkSens < 0 || wkSens > 4) wkSens = 2;
+  for (int k = 0; k < WK_TPL_MAX; k++) {
+    char key[8]; snprintf(key, sizeof(key), "wk%d", k);
+    size_t bytes = prefs.getBytesLength(key);
+    if (bytes == 0 || bytes % (WK_NC * 2) != 0) return;
+    int L = (int)(bytes / (WK_NC * 2));
+    if (L > WK_MAXF) return;
+    int16_t* q = (int16_t*)malloc(bytes);
+    if (!q) return;
+    prefs.getBytes(key, q, bytes);
+    float* f = (float*)ps_malloc(sizeof(float) * L * WK_NC);
+    if (!f) { free(q); return; }
+    for (int i = 0; i < L * WK_NC; i++) f[i] = q[i] / 256.0f;
+    free(q);
+    if (wkTpl[k]) free(wkTpl[k]);
+    wkTpl[k] = f; wkTplLen[k] = L;
+  }
+  if (wkThr > 0) wkTplCount = WK_TPL_MAX;
+}
+
+// Робить відбиток слова з останнього запису (recBuf) і кладе в комірку idx
+static bool wkMakeTemplate(int idx) {
+  int n = (int)(recLen / 2);
+  int maxSamples = WK_FFT + WK_HOP * (WK_MAXF - 1);
+  if (n > maxSamples) n = maxSamples;
+  float eng[WK_MAXF];
+  int T = wkFeatures((const int16_t*)recBuf, n, wkUtt, eng, WK_MAXF);
+  if (T < 20) return false;
+  float mx = -1e9f;
+  for (int t = 0; t < T; t++) if (eng[t] > mx) mx = eng[t];
+  int end = T - 1;
+  while (end > 10 && eng[end] < mx - 3.5f) end--;       // обрізаємо тишу в кінці
+  int len = end + 1;
+  if (len < 20) return false;
+  wkCmn(wkUtt, len, len);
+  float* f = (float*)ps_malloc(sizeof(float) * len * WK_NC);
+  if (!f) return false;
+  memcpy(f, wkUtt, sizeof(float) * len * WK_NC);
+  if (wkTpl[idx]) free(wkTpl[idx]);
+  wkTpl[idx] = f; wkTplLen[idx] = len;
+  return true;
+}
+
+void learnWord() {
+  stopRadioStream();
+  if (wakeMicOn) { micStop(); wakeMicOn = false; }
+  wkTplCount = 0;
+  int got = 0, tries = 0;
+  while (got < WK_TPL_MAX && tries < 9) {
+    tries++;
+    char l2[64];
+    snprintf(l2, sizeof(l2), "Скажіть: Привіт, Робот (%d/%d)", got + 1, WK_TPL_MAX);
+    showStatus("Навчання слова", l2);
+    delay(700);
+    beep(880, 120);
+    micStart(); wakeMicOn = true;
+    bool ok = vadCapture(7000, true);
+    micStop(); wakeMicOn = false;
+    if (!ok) { showStatus("Навчання слова", "Не почув, ще раз"); delay(1200); continue; }
+    if (!wkMakeTemplate(got)) { showStatus("Навчання слова", "Надто коротко, ще раз"); delay(1200); continue; }
+    got++;
+    showStatus("Навчання слова", "Добре!");
+    delay(700);
+  }
+  if (got < WK_TPL_MAX) {
+    showStatus("Навчання слова", "Не вийшло. Спробуйте ще раз");
+    delay(2500);
+    wkLoad();
+    return;
+  }
+  float sum = 0, mx = 0; int cnt = 0;
+  for (int a = 0; a < WK_TPL_MAX; a++)
+    for (int b = 0; b < WK_TPL_MAX; b++) if (a != b) {
+      int e;
+      float d = wkDtw(wkTpl[a], wkTplLen[a], wkTpl[b], wkTplLen[b], e);
+      if (d < 1e29f) { sum += d; if (d > mx) mx = d; cnt++; }
+    }
+  float avg = cnt ? sum / cnt : 10.0f;
+  float t1 = avg * 1.5f, t2 = mx * 1.2f;
+  wkThr = (t1 > t2) ? t1 : t2;
+  Serial.printf("Навчання: середня=%.2f, макс=%.2f, поріг=%.2f\n", avg, mx, wkThr);
+  wkTplCount = WK_TPL_MAX;
+  wkSave();
+  wakeOn = true;
+  prefs.putBool("wake", true);
+  showStatus("Готово", "Слово запам'ятав");
+  beep(660, 120); beep(880, 160);
+  delay(1500);
+}
+
 void wakeStep() {
+  if (wkTplCount == 0 || !wkUtt) return;
   if (!wakeMicOn) { micStart(); wakeMicOn = true; }
   if (!vadCapture(100, false)) return;
   micStop(); wakeMicOn = false;
 
-  uint32_t now = millis();
-  if (now - lastWakeStt < 4000) { wakeCooldownUntil = now + 500; return; }   // не частіше, ніж раз на 4 с
-  lastWakeStt = now;
+  int totalSamples = (int)(recLen / 2);
+  int n = totalSamples;
+  int maxSamples = WK_FFT + WK_HOP * (WK_MAXF - 1);
+  if (n > maxSamples) n = maxSamples;
+  float eng[WK_MAXF];
+  int T = wkFeatures((const int16_t*)recBuf, n, wkUtt, eng, WK_MAXF);
 
-  drawFace(FACE_THINK, "Слухаю...");
-  String text = transcribe();
-  String low = utf8Lower(text);
-  int pos = -1, wl = 0;
-  for (int i = 0; i < WAKE_WORD_COUNT; i++) {
-    int p = low.indexOf(WAKE_WORDS[i]);
-    if (p >= 0 && p < 30 && (pos < 0 || p < pos)) { pos = p; wl = strlen(WAKE_WORDS[i]); }
+  float best = 1e30f; int bestEnd = -1;
+  for (int k = 0; k < WK_TPL_MAX; k++) {
+    int L = wkTplLen[k];
+    int Nu = 2 * L + 14;
+    if (Nu > T) Nu = T;
+    if (Nu < L / 2) continue;
+    memcpy(wkUttN, wkUtt, sizeof(float) * Nu * WK_NC);
+    wkCmn(wkUttN, Nu, (Nu < L) ? Nu : L);
+    int e;
+    float d = wkDtw(wkTpl[k], L, wkUttN, Nu, e);
+    if (d < best) { best = d; bestEnd = e; }
   }
-  if (pos < 0) { Serial.printf("Ігнорую (без звертання): %s\n", text.c_str()); wakeCooldownUntil = millis() + 1000; return; }
+  float thr = wkThr * WK_SENS_MUL[wkSens];
+  wkLastDist = best;
+  Serial.printf("WAKE: відстань=%.2f поріг=%.2f\n", best, thr);
+  if (bestEnd < 0 || best > thr) { wakeCooldownUntil = millis() + 300; return; }
 
-  int e = pos + wl;                                        // пропускаємо закінчення слова: "роботе"
-  while (e < (int)text.length()) {
-    char ch = text[e];
-    if (ch == ' ' || ch == ',' || ch == '.' || ch == '!' || ch == '?' || ch == ':' || ch == ';' || ch == '-') break;
-    e++;
-  }
-  String cmd = text.substring(e);
-  while (cmd.length() && strchr(" ,.!?:;-", cmd[0])) cmd.remove(0, 1);
-  cmd.trim();
-  Serial.printf("Звертання! Команда: '%s'\n", cmd.c_str());
-
+  int endSample = (bestEnd + 1) * WK_HOP;
+  int remainMs = (totalSamples - endSample) * 1000 / REC_RATE - 800;   // мінус хвіст тиші
+  String cmd;
   bool resumeRadio = false;
-  if (cmd.length() < 6) {                                  // сказано лише "Робот" - чекаємо команду
+  if (remainMs >= 500) {                                    // команда сказана одразу після слова
+    size_t remain = (size_t)(totalSamples - endSample) * 2;
+    memmove(recBuf, recBuf + (size_t)endSample * 2, remain);
+    recLen = remain;
+    drawFace(FACE_THINK, "Розпізнаю...");
+    cmd = transcribe();
+  } else {                                                  // сказано лише "Привіт, Робот" - чекаємо команду
     beep(880, 120);
     drawFace(FACE_LISTEN, "Слухаю...");
     micStart(); wakeMicOn = true;
@@ -985,8 +1259,9 @@ void wakeStep() {
     if (!ok) { wakeCooldownUntil = millis() + 1000; return; }
     drawFace(FACE_THINK, "Розпізнаю...");
     cmd = transcribe();
-    if (!cmd.length()) { speak("Не розчув, повторіть, будь ласка."); wakeCooldownUntil = millis() + 1500; return; }
   }
+  if (!cmd.length()) { speak("Не розчув, повторіть, будь ласка."); wakeCooldownUntil = millis() + 1500; return; }
+  Serial.printf("Команда: '%s'\n", cmd.c_str());
   processCommand(cmd, resumeRadio);
   if (resumeRadio && radioWanted) startRadioStream();
   wakeCooldownUntil = millis() + 1500;
@@ -1148,6 +1423,13 @@ void startWebServer() {
     h += String("<h3>Голосове звертання</h3><p>Зараз: <b>") + (wakeOn ? "увімкнено" : "вимкнено") + "</b></p>"
          "<form method=POST action=/wake><input type=hidden name=on value=" + (wakeOn ? "0" : "1") + ">"
          "<button>" + (wakeOn ? "Вимкнути" : "Увімкнути") + "</button></form>";
+    h += String("<h3>Слово-активатор</h3><p>Навчено: <b>") + (wkTplCount ? "так" : "ні") + "</b>"
+         "<br>Остання відстань: " + String(wkLastDist, 1) + ", поріг: " + String(wkThr * WK_SENS_MUL[wkSens], 1) +
+         "<br>Рівень шуму: " + String((int)noiseFloor) + "</p>"
+         "<form method=POST action=/learn><button>Навчити слово «Привіт, Робот»</button></form>"
+         "<form method=POST action=/sens>Чутливість: <select name=v>";
+    for (int q = 0; q < 5; q++) h += String("<option value=") + q + (q == wkSens ? " selected>" : ">") + (q + 1) + "</option>";
+    h += "</select> <button>Зберегти</button></form><p><small>1 - рідше реагує, 5 - легше реагує.</small></p>";
     h += "<h3>Оновити з файлу .bin</h3>"
          "<form method=POST action=/update enctype='multipart/form-data'><input type=file name=fw accept='.bin'><br>"
          "<button>Завантажити прошивку</button></form>"
@@ -1158,6 +1440,19 @@ void startWebServer() {
     if (!authOk()) return;
     wakeOn = (webSrv->arg("on") == "1");
     prefs.putBool("wake", wakeOn);
+    webSrv->sendHeader("Location", "/");
+    webSrv->send(303);
+  });
+  webSrv->on("/learn", HTTP_POST, [authOk]() {
+    if (!authOk()) return;
+    learnRequested = true;
+    webSrv->sendHeader("Location", "/");
+    webSrv->send(303);
+  });
+  webSrv->on("/sens", HTTP_POST, [authOk]() {
+    if (!authOk()) return;
+    int v = webSrv->arg("v").toInt();
+    if (v >= 0 && v <= 4) { wkSens = v; prefs.putUChar("wsens", (uint8_t)v); }
     webSrv->sendHeader("Location", "/");
     webSrv->send(303);
   });
@@ -1215,6 +1510,8 @@ void setup() {
   curStation = prefs.getInt("st", 0);
   if (curStation < 0 || curStation >= STATION_COUNT) curStation = 0;
   wakeOn = prefs.getBool("wake", false);
+  wkInit();
+  wkLoad();
   volume = prefs.getUChar("vol", VOL_DEFAULT);
   if (volume > VOL_STEPS) volume = VOL_DEFAULT;
 
@@ -1265,7 +1562,8 @@ void loop() {
     if (held) handleTalk();
   }
 
-  if (WAKE_ENABLED && wakeOn && !otaBusy && WiFi.status() == WL_CONNECTED && !radioWanted && millis() > wakeCooldownUntil) {
+  if (learnRequested && !otaBusy) { learnRequested = false; learnWord(); }
+  if (WAKE_ENABLED && wakeOn && wkTplCount > 0 && !otaBusy && WiFi.status() == WL_CONNECTED && !radioWanted && millis() > wakeCooldownUntil) {
     wakeStep();
   } else if (wakeMicOn) {
     micStop(); wakeMicOn = false;
