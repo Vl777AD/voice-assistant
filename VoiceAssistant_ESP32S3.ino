@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "2.4";
+const char* FW_VERSION = "2.5";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -104,6 +104,7 @@ const uint8_t VOL_DEFAULT  = 14;
 const int     MIC_SHIFT    = 14;     // підсилення мікрофона: менше число = гучніше (16 = без підсилення)
 const int     MAX_REC_SEC  = 12;
 const bool    WAKE_ENABLED   = true;     // реагувати на звертання голосом (без кнопки), коли радіо вимкнене
+const int     WAKE_SPEECH_LEVEL = 900;   // мін. гучність голосу для слова-активатора і команди (шум плати нижче)
 const int     WAKE_MIN_LEVEL = 350;      // поріг гучності для початку фрази (менше - чутливіше; більше - менше хибних спрацювань)
 static const char* WAKE_WORDS[] = { "робот", "помічник", "помощник", "асистент", "ассистент" };
 static const int   WAKE_WORD_COUNT = sizeof(WAKE_WORDS) / sizeof(WAKE_WORDS[0]);
@@ -1266,6 +1267,21 @@ void micTest() {
   delay(800);
 }
 
+// Найгучніший відрізок запису (середнє |x| за ~60 мс): відсіює шум плати і тишу
+static float recLoudness(size_t fromSample) {
+  const int16_t* d = (const int16_t*)recBuf;
+  size_t total = recLen / 2;
+  const size_t W = 960;
+  float best = 0;
+  for (size_t i = fromSample; i + W <= total; i += W / 2) {
+    long sum = 0;
+    for (size_t j = 0; j < W; j++) { int v = d[i + j]; sum += v < 0 ? -v : v; }
+    float m = (float)sum / W;
+    if (m > best) best = m;
+  }
+  return best;
+}
+
 void wakeStep() {
   if (wkTplCount == 0 || !wkUtt) return;
   if (!wakeMicOn) { micStart(); wakeMicOn = true; }
@@ -1293,7 +1309,9 @@ void wakeStep() {
   }
   float thr = wkThr * WK_SENS_MUL[wkSens];
   wkLastDist = best;
-  Serial.printf("WAKE: відстань=%.2f поріг=%.2f\n", best, thr);
+  float phraseLoud = recLoudness(0);
+  if (phraseLoud < WAKE_SPEECH_LEVEL) best = 1e30f;          // надто тихо - це шум, а не голос
+  Serial.printf("WAKE: відстань=%.2f поріг=%.2f гучність=%.0f\n", best, thr, phraseLoud);
   if (bestEnd < 0 || best > thr) { wakeCooldownUntil = millis() + 300; return; }
 
   int endSample = (bestEnd + 1) * WK_HOP;
@@ -1304,6 +1322,7 @@ void wakeStep() {
     size_t remain = (size_t)(totalSamples - endSample) * 2;
     memmove(recBuf, recBuf + (size_t)endSample * 2, remain);
     recLen = remain;
+    if (recLoudness(0) < WAKE_SPEECH_LEVEL) { wakeCooldownUntil = millis() + 1500; return; }
     drawFace(FACE_THINK, "Розпізнаю...");
     cmd = transcribe();
   } else {                                                  // сказано лише "Привіт, Робот" - чекаємо команду
@@ -1312,11 +1331,11 @@ void wakeStep() {
     micStart(); wakeMicOn = true;
     bool ok = vadCapture(6000, true);
     micStop(); wakeMicOn = false;
-    if (!ok) { wakeCooldownUntil = millis() + 1000; return; }
+    if (!ok || recLoudness(0) < WAKE_SPEECH_LEVEL) { wakeCooldownUntil = millis() + 2000; return; }
     drawFace(FACE_THINK, "Розпізнаю...");
     cmd = transcribe();
   }
-  if (!cmd.length()) { speak("Не розчув, повторіть, будь ласка."); wakeCooldownUntil = millis() + 1500; return; }
+  if (!cmd.length()) { wakeCooldownUntil = millis() + 3000; return; }
   Serial.printf("Команда: '%s'\n", cmd.c_str());
   processCommand(cmd, resumeRadio);
   if (resumeRadio && radioWanted) startRadioStream();
