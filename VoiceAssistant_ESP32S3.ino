@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.10";
+const char* FW_VERSION = "1.11";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -513,6 +513,14 @@ void reportApiError(WiFiClientSecure& c, const Resp& r, const char* what) {
   String msg = body;
   if (mi >= 0) { msg = body.substring(mi + 9); msg.replace("\"", ""); msg.replace(":", " "); }
   msg.trim();
+  int ta = msg.indexOf("try again in");                   // для лімітів: скільки чекати
+  if (ta >= 0) {
+    String tail = msg.substring(ta + 13);
+    int dot = tail.indexOf(' '); if (dot > 0) tail = tail.substring(0, dot);
+    int pr = msg.indexOf(" per ");
+    String kind = (pr >= 0) ? msg.substring(pr + 5, min((int)msg.length(), pr + 15)) : String("");
+    msg = "Зачекайте " + tail + " (" + kind + ")";
+  }
   if (msg.length() > 70) msg = msg.substring(0, 70);
   showStatus("Помилка API", d + " " + msg);
   delay(7000);
