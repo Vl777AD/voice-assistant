@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.3";
+const char* FW_VERSION = "1.4";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -95,6 +95,10 @@ const uint8_t VOL_STEPS    = 20;
 const uint8_t VOL_DEFAULT  = 8;
 const int     MIC_SHIFT    = 14;     // підсилення мікрофона: менше число = гучніше (16 = без підсилення)
 const int     MAX_REC_SEC  = 12;
+const bool    WAKE_ENABLED   = true;     // реагувати на звертання голосом (без кнопки), коли радіо вимкнене
+const int     WAKE_MIN_LEVEL = 350;      // поріг гучності для початку фрази (менше - чутливіше; більше - менше хибних спрацювань)
+static const char* WAKE_WORDS[] = { "робот", "помічник", "помощник", "асистент", "ассистент" };
+static const int   WAKE_WORD_COUNT = sizeof(WAKE_WORDS) / sizeof(WAKE_WORDS[0]);
 const int     MIN_REC_MS   = 400;
 const uint32_t RADIO_BUFFER = 64 * 1024;   // PSRAM дозволяє великий буфер
 const uint32_t TTS_BUFFER   = 32 * 1024;
@@ -295,7 +299,10 @@ void drawIdle() {
   } else if (radioWanted) {
     title = stations[curStation].name; f = FACE_HAPPY;
   } else {
-    title = ((millis() / 4000) % 2) ? WiFi.localIP().toString() : String("Голосовий помічник");
+    int ph = (millis() / 3500) % 3;
+    if (ph == 0) title = "Голосовий помічник";
+    else if (ph == 1) title = WAKE_ENABLED ? String("Скажіть: Робот...") : String("Тримайте кнопку");
+    else title = WiFi.localIP().toString();
     f = FACE_IDLE;
   }
   u8g2.clearBuffer();
@@ -389,8 +396,8 @@ String readLineBlock(WiFiClientSecure& c, uint32_t timeoutMs) {
   return s;
 }
 
-bool readResponseHeaders(WiFiClientSecure& c, Resp& r) {
-  String st = readLineBlock(c, 60000);
+bool readResponseHeaders(WiFiClientSecure& c, Resp& r, uint32_t firstLineMs = 60000) {
+  String st = readLineBlock(c, firstLineMs);
   if (!st.startsWith("HTTP/")) return false;
   r.status = st.substring(9, 12).toInt();
   while (true) {
@@ -584,6 +591,7 @@ String transcribe() {
   if (strlen(STT_LANGUAGE)) {
     pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n" + STT_LANGUAGE + "\r\n";
   }
+  pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nРобот, увімкни радіо.\r\n";
   pre += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"rec.wav\"\r\n"
          "Content-Type: audio/wav\r\n\r\n";
   String post = String("\r\n--") + boundary + "--\r\n";
@@ -693,37 +701,66 @@ static String urlEncode(const String& in) {
   return o;
 }
 
+// Короткий звуковий сигнал (перевірка динаміка і підтвердження)
+void beep(int hz, int ms) {
+  if (!out) return;
+  const int rate = 22050;
+  out->SetRate(rate);
+  if (!out->begin()) return;
+  int total = rate * ms / 1000;
+  for (int i = 0; i < total; i++) {
+    float ph = 2.0f * 3.14159265f * hz * i / rate;
+    int16_t v = (int16_t)(sinf(ph) * 12000.0f);
+    int16_t smp[2] = { v, v };
+    uint32_t t0 = millis();
+    while (!out->ConsumeSample(smp) && millis() - t0 < 200) delay(1);
+  }
+  delay(60);
+  out->stop();
+}
+
 // Озвучка одного короткого шматка (до ~180 символів)
 bool speakChunk(const String& chunk) {
   WiFiClientSecure c;
   c.setInsecure();
+  c.setHandshakeTimeout(10);
+  c.setTimeout(10);
+  uint32_t t0 = millis();
+  Serial.printf("TTS: з'єднання з translate.google.com...\n");
   if (!c.connect("translate.google.com", 443)) { Serial.println("TTS: немає з'єднання"); return false; }
+  Serial.printf("TTS: з'єднано за %u мс\n", (unsigned)(millis() - t0));
   c.printf("GET /translate_tts?ie=UTF-8&client=tw-ob&tl=%s&q=%s HTTP/1.1\r\n"
            "Host: translate.google.com\r\n"
            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n"
            "Accept: */*\r\nConnection: close\r\n\r\n",
            TTS_LANG, urlEncode(chunk).c_str());
   Resp r;
-  if (!readResponseHeaders(c, r)) { Serial.println("TTS: немає відповіді"); return false; }
+  if (!readResponseHeaders(c, r, 10000)) { Serial.println("TTS: немає відповіді"); return false; }
+  Serial.printf("TTS: HTTP %d, chunked=%d, len=%ld\n", r.status, (int)r.chunked, r.len);
   if (r.status != 200) { reportApiError(c, r, "TTS"); return false; }
 
   HttpBodySource src(c, r);
   AudioFileSourceBuffer *b = new AudioFileSourceBuffer(&src, TTS_BUFFER);
   AudioGeneratorMP3 *gen = new AudioGeneratorMP3();
+  bool played = false;
   if (gen->begin(b, out)) {
-    uint32_t t0 = millis();
-    while (gen->isRunning() && millis() - t0 < 30000) {
+    uint32_t tp = millis();
+    while (gen->isRunning() && millis() - tp < 30000) {
       if (!gen->loop()) break;
       speakFaceTick();
+      played = true;
       if (src.finished() && b->getFillLevel() == 0) break;     // усе відтворено
     }
     delay(150);                                                // дати DMA дограти хвіст
+  } else {
+    Serial.println("TTS: не вдалося запустити MP3-декодер");
   }
+  Serial.printf("TTS: готово, відтворено=%d\n", (int)played);
   gen->stop();
   delete gen;
   b->close();
   delete b;
-  return true;
+  return played;
 }
 
 void speak(const String& text) {
@@ -731,6 +768,7 @@ void speak(const String& text) {
   drawFace(FACE_SPEAK, "Говорю");
 
   const size_t MAXC = 170;
+  bool failed = false;
   String rest = text;
   rest.trim();
   while (rest.length()) {
@@ -755,12 +793,169 @@ void speak(const String& text) {
       rest = rest.substring(cut);
     }
     chunk.trim(); rest.trim();
-    if (chunk.length() && !speakChunk(chunk)) break;
+    if (chunk.length() && !speakChunk(chunk)) { failed = true; break; }
+  }
+  if (failed) {                                            // озвучка недоступна - показуємо текст
+    showStatus("Відповідь", text);
+    delay(5000);
   }
 }
 
 // ============================ ДІАЛОГ ============================
+// Виконує команду (текст уже розпізнано): чат -> інструменти -> озвучка
+void processCommand(const String& userText, bool& resumeRadio) {
+  drawFace(FACE_THINK, "Думаю...");
+  ChatResult cr = chat(userText);
+  if (!cr.ok) {
+    speak("Вибачте, сталася помилка зв'язку.");
+    return;
+  }
+  String say = cr.content;
+  if (cr.tool == "play_radio") {
+    int idx = findStation(cr.arg);
+    if (idx < 0) idx = curStation;
+    curStation = idx; radioWanted = true; resumeRadio = true; markPrefs();
+    if (!say.length()) say = String("Вмикаю ") + stations[idx].name;
+  } else if (cr.tool == "stop_radio") {
+    radioWanted = false; resumeRadio = false;
+    if (!say.length()) say = "Радіо вимкнено";
+  } else if (cr.tool == "set_volume") {
+    setVolume(cr.arg.toInt());
+    if (!say.length()) say = String("Гучність ") + volume;
+  }
+  pushHistory(userText, say);
+  speak(say);
+}
+
+// ---------- Голосове звертання (без кнопки) ----------
+static bool wakeMicOn = false;
+static float noiseFloor = 150;
+static uint32_t wakeCooldownUntil = 0, lastWakeStt = 0, lastVadLog = 0;
+
+// Нижній регістр для латиниці й кирилиці (UTF-8); довжина в байтах не змінюється
+static String utf8Lower(const String& in) {
+  String o;
+  o.reserve(in.length());
+  for (size_t i = 0; i < in.length(); i++) {
+    uint8_t c = (uint8_t)in[i];
+    if (c >= 'A' && c <= 'Z') { o += (char)(c + 32); continue; }
+    if (c == 0xD0 && i + 1 < in.length()) {
+      uint8_t d = (uint8_t)in[i + 1];
+      if (d >= 0x90 && d <= 0x9F) { o += (char)0xD0; o += (char)(d + 0x20); i++; continue; }
+      if (d >= 0xA0 && d <= 0xAF) { o += (char)0xD1; o += (char)(d - 0x20); i++; continue; }
+      if (d == 0x81) { o += (char)0xD1; o += (char)0x91; i++; continue; }
+      if (d == 0x84) { o += (char)0xD1; o += (char)0x94; i++; continue; }
+      if (d == 0x86) { o += (char)0xD1; o += (char)0x96; i++; continue; }
+      if (d == 0x87) { o += (char)0xD1; o += (char)0x97; i++; continue; }
+    }
+    if (c == 0xD2 && i + 1 < in.length() && (uint8_t)in[i + 1] == 0x90) { o += (char)0xD2; o += (char)0x91; i++; continue; }
+    o += (char)c;
+  }
+  return o;
+}
+
+// Слухає мікрофон (вже увімкнений) і записує одну фразу в recBuf. true - фразу записано.
+bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
+  static int32_t raw[512];
+  int16_t tmp[512];
+  recLen = 0;
+  bool speaking = false;
+  uint32_t tStart = millis(), lastLoud = 0, lastUi = 0;
+  float maxLevel = 0;
+  while (true) {
+    size_t br = 0;
+    i2s_read(I2S_NUM_1, raw, sizeof(raw), &br, 100 / portTICK_PERIOD_MS);
+    int n = br / 4;
+    uint32_t now = millis();
+    if (n <= 0) {
+      if (!speaking && now - tStart > startTimeoutMs) return false;
+      continue;
+    }
+    long sum = 0;
+    for (int i = 0; i < n; i++) {
+      int32_t v = raw[i] >> MIC_SHIFT;
+      if (v > 32767) v = 32767;
+      if (v < -32768) v = -32768;
+      tmp[i] = (int16_t)v;
+      sum += v < 0 ? -v : v;
+    }
+    float level = (float)sum / n;
+    if (level > maxLevel) maxLevel = level;
+    float startThr = noiseFloor * 4.0f;
+    if (startThr < WAKE_MIN_LEVEL) startThr = WAKE_MIN_LEVEL;
+    float keepThr = noiseFloor * 2.5f;
+    if (keepThr < WAKE_MIN_LEVEL * 0.6f) keepThr = WAKE_MIN_LEVEL * 0.6f;
+    if (!speaking) {
+      noiseFloor = noiseFloor * 0.97f + level * 0.03f;
+      if (noiseFloor < 20) noiseFloor = 20;
+      if (noiseFloor > 2000) noiseFloor = 2000;
+      if (now - lastVadLog > 5000) {
+        lastVadLog = now;
+        Serial.printf("VAD: шум=%.0f, макс=%.0f, поріг=%.0f\n", noiseFloor, maxLevel, startThr);
+        maxLevel = 0;
+      }
+      if (level > startThr) { speaking = true; lastLoud = now; }
+      else if (now - tStart > startTimeoutMs) return false;
+    }
+    if (speaking) {
+      if (recLen + (size_t)n * 2 <= MAX_REC_BYTES) { memcpy(recBuf + recLen, tmp, (size_t)n * 2); recLen += (size_t)n * 2; }
+      if (level > keepThr) lastLoud = now;
+      if (showFace && now - lastUi > 150) { lastUi = now; drawFace(FACE_LISTEN, "Слухаю...", false, (int)(level * 4)); }
+      if (now - lastLoud > 800 || recLen + 1024 > MAX_REC_BYTES) break;
+    }
+  }
+  return recLen >= (size_t)REC_RATE * 2 * 600 / 1000;         // мінімум 0,6 с
+}
+
+void wakeStep() {
+  if (!wakeMicOn) { micStart(); wakeMicOn = true; }
+  if (!vadCapture(100, false)) return;
+  micStop(); wakeMicOn = false;
+
+  uint32_t now = millis();
+  if (now - lastWakeStt < 2500) { wakeCooldownUntil = now + 500; return; }   // не частіше, ніж раз на 2,5 с
+  lastWakeStt = now;
+
+  drawFace(FACE_THINK, "Слухаю...");
+  String text = transcribe();
+  String low = utf8Lower(text);
+  int pos = -1, wl = 0;
+  for (int i = 0; i < WAKE_WORD_COUNT; i++) {
+    int p = low.indexOf(WAKE_WORDS[i]);
+    if (p >= 0 && p < 30 && (pos < 0 || p < pos)) { pos = p; wl = strlen(WAKE_WORDS[i]); }
+  }
+  if (pos < 0) { Serial.printf("Ігнорую (без звертання): %s\n", text.c_str()); return; }
+
+  int e = pos + wl;                                        // пропускаємо закінчення слова: "роботе"
+  while (e < (int)text.length()) {
+    char ch = text[e];
+    if (ch == ' ' || ch == ',' || ch == '.' || ch == '!' || ch == '?' || ch == ':' || ch == ';' || ch == '-') break;
+    e++;
+  }
+  String cmd = text.substring(e);
+  while (cmd.length() && strchr(" ,.!?:;-", cmd[0])) cmd.remove(0, 1);
+  cmd.trim();
+  Serial.printf("Звертання! Команда: '%s'\n", cmd.c_str());
+
+  bool resumeRadio = false;
+  if (cmd.length() < 6) {                                  // сказано лише "Робот" - чекаємо команду
+    beep(880, 120);
+    drawFace(FACE_LISTEN, "Слухаю...");
+    micStart(); wakeMicOn = true;
+    bool ok = vadCapture(6000, true);
+    micStop(); wakeMicOn = false;
+    if (!ok) { wakeCooldownUntil = millis() + 1000; return; }
+    drawFace(FACE_THINK, "Розпізнаю...");
+    cmd = transcribe();
+    if (!cmd.length()) { speak("Не розчув, повторіть, будь ласка."); wakeCooldownUntil = millis() + 1500; return; }
+  }
+  processCommand(cmd, resumeRadio);
+  if (resumeRadio && radioWanted) startRadioStream();
+  wakeCooldownUntil = millis() + 1500;
+}
+
 void handleTalk() {
+  if (wakeMicOn) { micStop(); wakeMicOn = false; }
   bool resumeRadio = radioWanted;
   stopRadioStream();                       // звільняємо пам'ять і I2S-вихід
 
@@ -773,34 +968,12 @@ void handleTalk() {
   } else {
     drawFace(FACE_THINK, "Розпізнаю...");
     String userText = transcribe();
-    if (userText.length() == 0) {
-      speak("Не розчув, повторіть, будь ласка.");
-    } else {
-      drawFace(FACE_THINK, "Думаю...");
-      ChatResult cr = chat(userText);
-      if (!cr.ok) {
-        speak("Вибачте, сталася помилка зв'язку.");
-      } else {
-        String say = cr.content;
-        if (cr.tool == "play_radio") {
-          int idx = findStation(cr.arg);
-          if (idx < 0) idx = curStation;
-          curStation = idx; radioWanted = true; resumeRadio = true; markPrefs();
-          if (!say.length()) say = String("Вмикаю ") + stations[idx].name;
-        } else if (cr.tool == "stop_radio") {
-          radioWanted = false; resumeRadio = false;
-          if (!say.length()) say = "Радіо вимкнено";
-        } else if (cr.tool == "set_volume") {
-          setVolume(cr.arg.toInt());
-          if (!say.length()) say = String("Гучність ") + volume;
-        }
-        pushHistory(userText, say);
-        speak(say);
-      }
-    }
+    if (userText.length() == 0) speak("Не розчув, повторіть, будь ласка.");
+    else processCommand(userText, resumeRadio);
   }
   while (digitalRead(PIN_TALK) == LOW) delay(10);   // чекаємо відпускання кнопки
   if (resumeRadio && radioWanted) startRadioStream();
+  wakeCooldownUntil = millis() + 1500;
 }
 
 // ============================ SETUP / LOOP ============================
@@ -1007,6 +1180,8 @@ void setup() {
     runConfigPortal();
   }
   startWebServer();
+  beep(660, 120);                                          // сигнал готовності й перевірка динаміка
+  beep(880, 160);
   Serial.printf("Версія %s, IP %s\n", FW_VERSION, WiFi.localIP().toString().c_str());
 }
 
@@ -1015,6 +1190,12 @@ void loop() {
   if (digitalRead(PIN_TALK) == LOW) {
     delay(30);
     if (digitalRead(PIN_TALK) == LOW) handleTalk();
+  }
+
+  if (WAKE_ENABLED && WiFi.status() == WL_CONNECTED && !radioWanted && millis() > wakeCooldownUntil) {
+    wakeStep();
+  } else if (wakeMicOn) {
+    micStop(); wakeMicOn = false;
   }
 
   bool dn = (digitalRead(PIN_VOL_DN) == LOW), up = (digitalRead(PIN_VOL_UP) == LOW);
