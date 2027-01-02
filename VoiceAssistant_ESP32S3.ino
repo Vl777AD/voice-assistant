@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "2.0";
+const char* FW_VERSION = "2.1";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -563,6 +563,19 @@ void micStart() {
 
 void micStop() { i2s_driver_uninstall(I2S_NUM_1); }
 
+// Один відлік мікрофона: прибираємо постійну складову (DC-зсув INMP441) повільним фільтром
+static float micDc = 0;
+static bool  micDcInit = false;
+static inline int16_t micSample(int32_t rawv) {
+  float x = (float)(rawv >> MIC_SHIFT);
+  if (!micDcInit) { micDc = x; micDcInit = true; }
+  micDc += (x - micDc) * 0.002f;
+  float y = x - micDc;
+  if (y > 32767.0f) y = 32767.0f;
+  if (y < -32768.0f) y = -32768.0f;
+  return (int16_t)y;
+}
+
 // Записує у PSRAM, поки натиснута TALK. Повертає true, якщо запис достатньо довгий.
 bool recordWhileHeld() {
   recLen = 0;
@@ -578,9 +591,7 @@ bool recordWhileHeld() {
     int peak = 0;
     int16_t* dst = (int16_t*)(recBuf + recLen);
     for (int i = 0; i < n; i++) {
-      int32_t v = raw[i] >> MIC_SHIFT;
-      if (v > 32767) v = 32767;
-      if (v < -32768) v = -32768;
+      int32_t v = micSample(raw[i]);
       dst[i] = (int16_t)v;
       int a = v < 0 ? -v : v;
       if (a > peak) peak = a;
@@ -913,9 +924,7 @@ bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
     }
     long sum = 0;
     for (int i = 0; i < n; i++) {
-      int32_t v = raw[i] >> MIC_SHIFT;
-      if (v > 32767) v = 32767;
-      if (v < -32768) v = -32768;
+      int32_t v = micSample(raw[i]);
       tmp[i] = (int16_t)v;
       sum += v < 0 ? -v : v;
     }
@@ -928,7 +937,7 @@ bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
     if (!speaking) {
       noiseFloor = noiseFloor * 0.97f + level * 0.03f;
       if (noiseFloor < 20) noiseFloor = 20;
-      if (noiseFloor > 2000) noiseFloor = 2000;
+      if (noiseFloor > 6000) noiseFloor = 6000;
       if (now - lastVadLog > 5000) {
         lastVadLog = now;
         Serial.printf("VAD: шум=%.0f, макс=%.0f, поріг=%.0f\n", noiseFloor, maxLevel, startThr);
