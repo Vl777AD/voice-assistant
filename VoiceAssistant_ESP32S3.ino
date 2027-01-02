@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.11";
+const char* FW_VERSION = "1.12";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -81,6 +81,12 @@ const char* TTS_LANG     = "uk";                  // мова озвучки (Go
 #define PIN_SPK_BCLK 15
 #define PIN_SPK_LRC  16
 #define PIN_SPK_DOUT 7
+// Коли звук не грає, тримаємо лінії підсилювача на землі, щоб вони не ловили наводки
+static inline void quietSpk() {
+  pinMode(PIN_SPK_BCLK, OUTPUT); digitalWrite(PIN_SPK_BCLK, LOW);
+  pinMode(PIN_SPK_LRC, OUTPUT);  digitalWrite(PIN_SPK_LRC, LOW);
+  pinMode(PIN_SPK_DOUT, OUTPUT); digitalWrite(PIN_SPK_DOUT, LOW);
+}
 // Мікрофон (INMP441)
 #define PIN_MIC_SCK  5
 #define PIN_MIC_WS   4
@@ -1173,6 +1179,7 @@ void startWebServer() {
 }
 
 void setup() {
+  quietSpk();
   Serial.begin(115200);
   pinMode(PIN_TALK, INPUT_PULLUP);
   pinMode(PIN_VOL_DN, INPUT_PULLUP);
@@ -1230,6 +1237,10 @@ void setup() {
 
 void loop() {
   if (webSrv) webSrv->handleClient();
+  {
+    static uint32_t lastQuiet = 0;
+    if (!(rMp3 && rMp3->isRunning()) && millis() - lastQuiet > 300) { lastQuiet = millis(); quietSpk(); }
+  }
   if (digitalRead(PIN_TALK) == HIGH) {
     talkArmed = true;
   } else if (talkArmed && millis() > 8000) {              // перші 8 с після запуску кнопка ігнорується
