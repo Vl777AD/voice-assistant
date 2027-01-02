@@ -61,11 +61,12 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "1.5";
+const char* FW_VERSION = "1.7";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
 bool wakeOn = false;      // голосове звертання (зберігається в налаштуваннях, за замовчуванням вимкнено)
+bool talkArmed = false;   // кнопка TALK реагує лише після того, як її побачили відпущеною
 bool otaBusy = false;     // під час оновлення прошивки мікрофон не слухаємо
 const char* AP_NAME = "Voice-Setup";
 const char* AP_PASS = "voice1234";
@@ -973,7 +974,12 @@ void handleTalk() {
     if (userText.length() == 0) speak("Не розчув, повторіть, будь ласка.");
     else processCommand(userText, resumeRadio);
   }
-  while (digitalRead(PIN_TALK) == LOW) delay(10);   // чекаємо відпускання кнопки
+  uint32_t tw = millis();
+  while (digitalRead(PIN_TALK) == LOW && millis() - tw < 4000) delay(10);   // чекаємо відпускання кнопки
+  if (digitalRead(PIN_TALK) == LOW) {                                       // кнопка "залипла" (замкнений GPIO 0)
+    talkArmed = false;
+    Serial.println("УВАГА: GPIO 0 (BOOT) постійно в стані LOW - перевірте дроти/кнопку");
+  }
   if (resumeRadio && radioWanted) startRadioStream();
   wakeCooldownUntil = millis() + 1500;
 }
@@ -1161,7 +1167,7 @@ void setup() {
   u8g2.begin();
   u8g2.setBusClock(400000);
   u8g2.enableUTF8Print();
-  showStatus("Запуск...");
+  showStatus((String("Запуск v") + FW_VERSION).c_str());
 
   recBuf = (uint8_t*)ps_malloc(MAX_REC_BYTES);
   if (!recBuf) {
@@ -1197,6 +1203,12 @@ void setup() {
     runConfigPortal();
   }
   startWebServer();
+  {                                                        // діагностика: версія й стан кнопок (3 с)
+    char l2[48];
+    snprintf(l2, sizeof(l2), "G0=%d G39=%d G40=%d", digitalRead(PIN_TALK), digitalRead(PIN_VOL_DN), digitalRead(PIN_VOL_UP));
+    showStatus((String("Версія ") + FW_VERSION).c_str(), l2);
+    delay(3000);
+  }
   beep(660, 120);                                          // сигнал готовності й перевірка динаміка
   beep(880, 160);
   Serial.printf("Версія %s, IP %s\n", FW_VERSION, WiFi.localIP().toString().c_str());
@@ -1204,9 +1216,12 @@ void setup() {
 
 void loop() {
   if (webSrv) webSrv->handleClient();
-  if (digitalRead(PIN_TALK) == LOW) {
-    delay(30);
-    if (digitalRead(PIN_TALK) == LOW) handleTalk();
+  if (digitalRead(PIN_TALK) == HIGH) {
+    talkArmed = true;
+  } else if (talkArmed && millis() > 8000) {              // перші 8 с після запуску кнопка ігнорується
+    bool held = true;                                      // кнопка має бути стабільно натиснута 200 мс
+    for (int i = 0; i < 10 && held; i++) { delay(20); if (digitalRead(PIN_TALK) == HIGH) held = false; }
+    if (held) handleTalk();
   }
 
   if (WAKE_ENABLED && wakeOn && !otaBusy && WiFi.status() == WL_CONNECTED && !radioWanted && millis() > wakeCooldownUntil) {
