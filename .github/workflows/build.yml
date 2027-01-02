@@ -26,6 +26,7 @@ jobs:
 
       - name: Prepare sketch folder
         run: |
+          # Якщо .ino завантажено просто в корінь репозиторію - кладемо його у папку з тією ж назвою
           if [ -f VoiceAssistant_ESP32S3.ino ]; then
             mkdir -p VoiceAssistant_ESP32S3
             cp VoiceAssistant_ESP32S3.ino VoiceAssistant_ESP32S3/
@@ -35,7 +36,7 @@ jobs:
       - name: Compile
         run: |
           arduino-cli compile \
-            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=cdc,PartitionScheme=app3M_fat9M_16MB,FlashMode=qio" \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,PartitionScheme=app3M_fat9M_16MB,FlashMode=qio" \
             --export-binaries \
             VoiceAssistant_ESP32S3
           mkdir -p out
@@ -48,7 +49,7 @@ jobs:
           name: firmware
           path: out/*.bin
 
-      - name: Publish release "latest"
+      - name: Publish release "latest" (plate downloads the update from here)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
