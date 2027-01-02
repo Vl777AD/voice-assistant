@@ -61,7 +61,7 @@
 // ===================== НАЛАШТУВАННЯ =====================
 // Wi-Fi і ключ Groq вводяться через сторінку налаштувань на платі (див. вище)
 String cfgSsid, cfgPass, cfgKey, cfgRepo;
-const char* FW_VERSION = "2.3";
+const char* FW_VERSION = "2.4";
 const char* DEFAULT_REPO = "Vl777AD/voice-assistant";   // GitHub: власник/назва (друга літера - мала L)
 const char* FW_ASSET   = "VoiceAssistant_ESP32S3.ino.bin";   // файл у GitHub Release "latest"
 WebServer* webSrv = nullptr;
@@ -932,14 +932,15 @@ bool vadCapture(uint32_t startTimeoutMs, bool showFace) {
     }
     float level = (float)sum / n;
     if (level > maxLevel) maxLevel = level;
-    float startThr = noiseFloor * 4.0f;
+    float startThr = noiseFloor * 3.0f;
     if (startThr < WAKE_MIN_LEVEL) startThr = WAKE_MIN_LEVEL;
     float keepThr = noiseFloor * 2.5f;
     if (keepThr < WAKE_MIN_LEVEL * 0.6f) keepThr = WAKE_MIN_LEVEL * 0.6f;
     if (!speaking) {
-      noiseFloor = noiseFloor * 0.97f + level * 0.03f;
-      if (noiseFloor < 20) noiseFloor = 20;
-      if (noiseFloor > 6000) noiseFloor = 6000;
+      if (level < noiseFloor) noiseFloor = noiseFloor * 0.85f + level * 0.15f;      // тихішає - швидко слідуємо
+      else if (level < noiseFloor * 1.6f + 60) noiseFloor = noiseFloor * 0.995f + level * 0.005f; // росте повільно
+      if (noiseFloor < 40) noiseFloor = 40;
+      if (noiseFloor > 1200) noiseFloor = 1200;
       if (now - lastVadLog > 5000) {
         lastVadLog = now;
         Serial.printf("VAD: шум=%.0f, макс=%.0f, поріг=%.0f\n", noiseFloor, maxLevel, startThr);
